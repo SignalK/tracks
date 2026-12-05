@@ -4481,6 +4481,23 @@ describe('history import', () => {
     store.close()
   })
 
+  it('keeps the whole span a replacing import binned, even one dated after the moment it was written', () => {
+    const store = newStore()
+    const run = seconds(60_000, 120_000)
+    store.recordTrack(ctx, [run], 9000, true)
+    expect(store.deletedSpans()).toEqual([{ context: ctx, from: 60_000, to: 119_000 }])
+    store.close()
+  })
+
+  it('ends a delete at the last stored position when that lies after the moment of the delete', () => {
+    const store = newStore()
+    store.newPosition(ctx, [60, 24], 5000)
+    store.newPosition(ctx, [60, 24], 50_000)
+    store.binRecorded(ctx, 1000, Number.POSITIVE_INFINITY, 9000, false)
+    expect(store.deletedSpans()).toEqual([{ context: ctx, from: 1000, to: 50_000 }])
+    store.close()
+  })
+
   it('leaves out what lies in a span deleted from the recording', async () => {
     const store = newStore()
     store.binRecorded(ctx, 1500, 2500, 9000, true)

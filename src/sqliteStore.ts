@@ -3291,7 +3291,7 @@ export class SqliteTrackStore implements TrackStore {
       const first = points[0]
       const last = points.at(-1)
       if (first === undefined || last === undefined) continue
-      const { id } = this.binRecorded(context, first.timestamp, last.timestamp, deletedAt, keepEmpty)
+      const { id } = this.binSpan(context, first.timestamp, last.timestamp, deletedAt, keepEmpty)
       if (id !== undefined) binned.push(id)
     }
     this.fill(context, segments)
@@ -3529,7 +3529,7 @@ export class SqliteTrackStore implements TrackStore {
         const span: Span = [Math.min(first, binned?.from ?? first), Math.max(last, binned?.to ?? last)]
         let entry = binned?.id === undefined ? undefined : { id: binned.id, deletedAt: binned.deletedAt ?? now }
         for (const [from, to] of subtractSpans(span, replaced)) {
-          const { id } = this.binRecorded(context, from, to, now, state.keepEmpty, entry)
+          const { id } = this.binSpan(context, from, to, now, state.keepEmpty, entry)
           if (id !== undefined && id !== entry?.id) entry = { id, deletedAt: now }
         }
         binned = { ...(entry === undefined ? {} : entry), from: span[0], to: span[1] }
@@ -3675,6 +3675,33 @@ export class SqliteTrackStore implements TrackStore {
   }
 
   /**
+   * Delete a vessel's recording within `[from, to]`, as `binSpan` moves it.
+   *
+   * The span ends no later than `deletedAt`, or the last position stored if
+   * one is dated after it: a delete takes positions a source with a wrong
+   * clock dated ahead, and the span the history import leaves out still ends
+   * at what was stored rather than at whatever `to` asked for.
+   */
+  binRecorded(
+    context: Context,
+    from: number | undefined,
+    to: number,
+    deletedAt: number,
+    keepEmpty: boolean,
+  ): { id?: number; known: boolean } {
+    const last = this.db
+      .prepare('SELECT timestamp FROM positions WHERE context_id = ? ORDER BY timestamp DESC LIMIT 1')
+      .get(this.idOf(context)) as { timestamp: number } | undefined
+    return this.binSpan(
+      context,
+      from,
+      Math.min(to, Math.max(deletedAt, last?.timestamp ?? deletedAt)),
+      deletedAt,
+      keepEmpty,
+    )
+  }
+
+  /**
    * Move a vessel's positions recorded within `[from, to]` into the recycle
    * bin, resolving to the entry's id and whether the store held the vessel at
    * all.
@@ -3689,26 +3716,17 @@ export class SqliteTrackStore implements TrackStore {
    * does. It names the entry by its time of deletion as well as its id, since
    * a restore frees the id for the next entry, of any vessel. When the entry
    * is gone, the positions start one of their own.
-   *
-   * The span ends no later than `deletedAt`, or the last position stored if
-   * one is dated after it, so that a delete takes positions a source with a
-   * wrong clock dated ahead, and the span the history import leaves out still
-   * ends at what was stored rather than at whatever `to` asked for.
    */
-  binRecorded(
+  private binSpan(
     context: Context,
     from: number | undefined,
-    requestedTo: number,
+    to: number,
     deletedAt: number,
     keepEmpty: boolean,
     entry?: { id: number; deletedAt: number },
   ): { id?: number; known: boolean } {
     const known = this.knows(context)
     const lower = from ?? Number.MIN_SAFE_INTEGER
-    const last = this.db
-      .prepare('SELECT timestamp FROM positions WHERE context_id = ? ORDER BY timestamp DESC LIMIT 1')
-      .get(this.idOf(context)) as { timestamp: number } | undefined
-    const to = Math.min(requestedTo, Math.max(deletedAt, last?.timestamp ?? deletedAt))
     const into =
       entry &&
       this.db
