@@ -3689,17 +3689,26 @@ export class SqliteTrackStore implements TrackStore {
    * does. It names the entry by its time of deletion as well as its id, since
    * a restore frees the id for the next entry, of any vessel. When the entry
    * is gone, the positions start one of their own.
+   *
+   * The span ends no later than `deletedAt`, or the last position stored if
+   * one is dated after it, so that a delete takes positions a source with a
+   * wrong clock dated ahead, and the span the history import leaves out still
+   * ends at what was stored rather than at whatever `to` asked for.
    */
   binRecorded(
     context: Context,
     from: number | undefined,
-    to: number,
+    requestedTo: number,
     deletedAt: number,
     keepEmpty: boolean,
     entry?: { id: number; deletedAt: number },
   ): { id?: number; known: boolean } {
     const known = this.knows(context)
     const lower = from ?? Number.MIN_SAFE_INTEGER
+    const last = this.db
+      .prepare('SELECT timestamp FROM positions WHERE context_id = ? ORDER BY timestamp DESC LIMIT 1')
+      .get(this.idOf(context)) as { timestamp: number } | undefined
+    const to = Math.min(requestedTo, Math.max(deletedAt, last?.timestamp ?? deletedAt))
     const into =
       entry &&
       this.db

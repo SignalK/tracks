@@ -4472,7 +4472,7 @@ describe('history import', () => {
   it('leaves out a bucket that reaches into a span deleted while the provider was read', async () => {
     const store = newStore()
     const run = seconds(0, 60_000)
-    store.binRecorded(ctx, 10_500, 20_000, 9000, true)
+    store.binRecorded(ctx, 10_500, 20_000, 30_000, true)
     store.saveHistoryImport({ context: ctx, startedAt: DAY_MS, filled: run.length }, [run])
     const times = (await store.getTimed(ctx)).map(({ timestamp }) => timestamp)
     expect(times).not.toContain(10_000)
