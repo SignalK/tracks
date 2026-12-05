@@ -215,7 +215,8 @@ export interface TrackStore {
    * and each of these resolves once committed, like `storeImport`.
    *
    * `binRecorded` moves a vessel's positions recorded within `[from, to]`,
-   * the span ending no later than `deletedAt` or the last position stored;
+   * those dated after `deletedAt` included, and deletes the span up to
+   * `deletedAt` at most;
    * `binImport` moves an imported track, or only its points within a span.
    */
   binRecorded?(

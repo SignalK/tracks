@@ -3677,10 +3677,10 @@ export class SqliteTrackStore implements TrackStore {
   /**
    * Delete a vessel's recording within `[from, to]`, as `binSpan` moves it.
    *
-   * The span ends no later than `deletedAt`, or the last position stored if
-   * one is dated after it: a delete takes positions a source with a wrong
-   * clock dated ahead, and the span the history import leaves out still ends
-   * at what was stored rather than at whatever `to` asked for.
+   * The deleted span, which the history import leaves out, ends no later than
+   * `deletedAt`: recording goes on, and what the history holds after it is not
+   * deleted. The positions moved reach up to the last one stored, so that a
+   * delete also takes those a source with a wrong clock dated ahead.
    */
   binRecorded(
     context: Context,
@@ -3692,13 +3692,11 @@ export class SqliteTrackStore implements TrackStore {
     const last = this.db
       .prepare('SELECT timestamp FROM positions WHERE context_id = ? ORDER BY timestamp DESC LIMIT 1')
       .get(this.idOf(context)) as { timestamp: number } | undefined
-    return this.binSpan(
-      context,
-      from,
-      Math.min(to, Math.max(deletedAt, last?.timestamp ?? deletedAt)),
-      deletedAt,
-      keepEmpty,
-    )
+    // A span starting after the delete keeps no time of its own, rather than
+    // ending before it starts.
+    const spanTo = Math.min(to, Math.max(deletedAt, from ?? deletedAt))
+    const through = Math.min(to, Math.max(deletedAt, last?.timestamp ?? deletedAt))
+    return this.binSpan(context, from, spanTo, deletedAt, keepEmpty, undefined, through)
   }
 
   /**
@@ -3716,6 +3714,9 @@ export class SqliteTrackStore implements TrackStore {
    * does. It names the entry by its time of deletion as well as its id, since
    * a restore frees the id for the next entry, of any vessel. When the entry
    * is gone, the positions start one of their own.
+   *
+   * `through` moves positions up to a later time than the span ends, without
+   * widening the span the history import leaves out.
    */
   private binSpan(
     context: Context,
@@ -3724,6 +3725,7 @@ export class SqliteTrackStore implements TrackStore {
     deletedAt: number,
     keepEmpty: boolean,
     entry?: { id: number; deletedAt: number },
+    through = to,
   ): { id?: number; known: boolean } {
     const known = this.knows(context)
     const lower = from ?? Number.MIN_SAFE_INTEGER
@@ -3747,7 +3749,7 @@ export class SqliteTrackStore implements TrackStore {
            SELECT ?, context_id, timestamp, lat_e7, lon_e7, s2cell FROM positions
            WHERE context_id = ? AND timestamp >= ? AND timestamp <= ?`,
         )
-        .run(id, this.idOf(context), lower, to).changes,
+        .run(id, this.idOf(context), lower, through).changes,
     )
     if (moved === 0 && !keepEmpty && into === undefined) {
       this.db.prepare('DELETE FROM recycle_bin WHERE id = ?').run(id)
@@ -3755,11 +3757,11 @@ export class SqliteTrackStore implements TrackStore {
     }
     this.db
       .prepare('DELETE FROM positions WHERE context_id = ? AND timestamp >= ? AND timestamp <= ?')
-      .run(this.idOf(context), lower, to)
+      .run(this.idOf(context), lower, through)
     // Only the days at either end keep positions to refine again; those in
     // between are empty now, and their significant positions go with them.
     if (moved > 0) {
-      this.invalidateLevels(context, lower, to)
+      this.invalidateLevels(context, lower, through)
       // One the bin took every position of waits on no day, and no pass
       // comes to it to say so.
       if (!this.knows(context)) {

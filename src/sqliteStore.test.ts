@@ -4489,12 +4489,13 @@ describe('history import', () => {
     store.close()
   })
 
-  it('ends a delete at the last stored position when that lies after the moment of the delete', () => {
+  it('moves a position dated after the delete, and ends the deleted span at the delete', () => {
     const store = newStore()
     store.newPosition(ctx, [60, 24], 5000)
     store.newPosition(ctx, [60, 24], 50_000)
     store.binRecorded(ctx, 1000, Number.POSITIVE_INFINITY, 9000, false)
-    expect(store.deletedSpans()).toEqual([{ context: ctx, from: 1000, to: 50_000 }])
+    expect(store.deletedSpans()).toEqual([{ context: ctx, from: 1000, to: 9000 }])
+    expect(store.binEntries()).toMatchObject([{ pointCount: 2 }])
     store.close()
   })
 

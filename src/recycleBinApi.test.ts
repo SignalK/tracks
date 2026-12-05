@@ -123,7 +123,8 @@ describe('deleting recorded tracks', () => {
       expect(await provider.deleteTrack(`recorded:${SELF_CONTEXT}`)).toBe(true)
       await request(h.app).get('/signalk/v1/api/vessels/self/track').expect(404)
       const bin = await request(h.app).get('/plugins/tracks/recycle-bin').expect(200)
-      expect(bin.body).toMatchObject([{ pointCount: 5, to: iso(wrongClock) }])
+      expect(bin.body).toMatchObject([{ pointCount: 5 }])
+      expect(Date.parse((bin.body as { to: string }[])[0]!.to)).toBeLessThanOrEqual(Date.now())
     }))
 
   it('deletes a position dated after now in a span that reaches it, and no further', () =>
@@ -135,7 +136,7 @@ describe('deleting recorded tracks', () => {
       expect(await provider.deleteTrackSpan(`recorded:${SELF_CONTEXT}`, span)).toBe(true)
       expect(await timesOf(provider, SELF_CONTEXT)).toHaveLength(4)
       const bin = await request(h.app).get('/plugins/tracks/recycle-bin').expect(200)
-      expect(bin.body).toMatchObject([{ pointCount: 1, to: iso(wrongClock) }])
+      expect(bin.body).toMatchObject([{ pointCount: 1 }])
     }))
 
   it('answers false for a vessel nobody has a track of', () =>
