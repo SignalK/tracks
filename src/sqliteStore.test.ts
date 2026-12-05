@@ -4355,7 +4355,7 @@ describe('a GPX file saved in slices', () => {
       const points = run(61, t0, 121)
       const state = saveSlices(store, uploading('replace'), [[[1, points.slice(0, 60)]]])
       store.restoreFromBin(state.binned!.id!)
-      const { id } = store.binRecorded(other, t0, t0 + 9 * SECOND, t0 + 1, false)
+      const { id } = store.binRecorded(other, t0, t0 + 9 * SECOND, t0 + 10 * SECOND, false)
       expect(id).toBe(state.binned!.id)
       saveSlices(store, state, [[[1, points.slice(60)]]])
       expect(store.binEntries().map(({ context, pointCount }) => [context, pointCount])).toEqual(
@@ -4472,12 +4472,47 @@ describe('history import', () => {
   it('leaves out a bucket that reaches into a span deleted while the provider was read', async () => {
     const store = newStore()
     const run = seconds(0, 60_000)
-    store.binRecorded(ctx, 10_500, 20_000, 9000, true)
+    store.binRecorded(ctx, 10_500, 20_000, 30_000, true)
     store.saveHistoryImport({ context: ctx, startedAt: DAY_MS, filled: run.length }, [run])
     const times = (await store.getTimed(ctx)).map(({ timestamp }) => timestamp)
     expect(times).not.toContain(10_000)
     expect(times).toContain(9000)
     expect(times).toContain(21_000)
+    store.close()
+  })
+
+  it('keeps the whole span a replacing import binned, even one dated after the moment it was written', () => {
+    const store = newStore()
+    const run = seconds(60_000, 120_000)
+    store.recordTrack(ctx, [run], 9000, true)
+    expect(store.deletedSpans()).toEqual([{ context: ctx, from: 60_000, to: 119_000 }])
+    store.close()
+  })
+
+  it('moves a position dated after the delete, and ends the deleted span at the delete', async () => {
+    const store = newStore()
+    const deletedAt = Date.now() - 1000
+    const wrongClock = Date.UTC(2063, 11, 22)
+    store.newPosition(ctx, [60, 24], deletedAt - 60_000)
+    // Recorded after the delete was asked for and before it was written.
+    store.newPosition(ctx, [60, 24.01], deletedAt + 500)
+    store.newPosition(ctx, [60, 24.02], wrongClock)
+    store.binRecorded(ctx, undefined, Number.POSITIVE_INFINITY, deletedAt, false)
+    expect(store.deletedSpans()).toEqual([{ context: ctx, to: deletedAt }])
+    expect(store.binEntries()).toMatchObject([{ pointCount: 2 }])
+    await expect(store.timeExtent(ctx)).resolves.toEqual({ first: deletedAt + 500, last: deletedAt + 500 })
+    store.close()
+  })
+
+  it('moves a position dated after a delete of a span that starts after it', () => {
+    const store = newStore()
+    const deletedAt = Date.now()
+    const wrongClock = Date.UTC(2063, 11, 22)
+    store.newPosition(ctx, [60, 24], deletedAt - 60_000)
+    store.newPosition(ctx, [60, 24.02], wrongClock)
+    store.binRecorded(ctx, deletedAt + 60_000, Date.UTC(2100, 0, 1), deletedAt, false)
+    expect(store.deletedSpans()).toEqual([{ context: ctx, from: deletedAt + 60_000, to: deletedAt }])
+    expect(store.binEntries()).toMatchObject([{ pointCount: 1 }])
     store.close()
   })
 

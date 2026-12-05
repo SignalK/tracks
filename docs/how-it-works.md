@@ -234,7 +234,8 @@ request rather than deleting the whole track). Deleting needs administrator righ
 access on a server with security turned off. The Tracks webapp offers both from each row.
 
 A recorded track has the id `tracks:recorded:<vessel context>`. Deleting it whole removes
-what was recorded up to now; the recording goes on, and what it records next is kept. With a
+what was recorded up to now, and any position dated later that a source with a wrong clock
+left; the recording goes on, and what it records next is kept. With a
 history provider installed a deleted span of the own vessel is kept even where nothing was
 recorded, and the history import leaves it out, since the History API has no way to delete data
 and the import would otherwise fill it back in.

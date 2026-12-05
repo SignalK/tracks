@@ -31,7 +31,8 @@ export function outsideSpans(points: TimedPosition[], spans: readonly DeletedSpa
 
 /** Whether `[start, start + width)`, or the instant `start` when `width` is 0, meets `[from, to]`. */
 function overlaps(start: number, width: number, { from, to }: DeletedSpan): boolean {
-  if (start > to) {
+  // A delete of a span after its own moment leaves out no time at all.
+  if (start > to || (from !== undefined && from > to)) {
     return false
   }
   if (from === undefined) {

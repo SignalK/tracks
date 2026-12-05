@@ -233,6 +233,11 @@ describe('leaving deleted spans out of what history returns', () => {
     expect(kept.map(({ timestamp }) => timestamp)).toEqual([t0 - MIN, t0 + 2 * MIN])
   })
 
+  it('leaves out nothing for a span that ends before it starts', () => {
+    const kept = outsideSpans([at(t0 - MIN, 2 * MIN), at(t0), at(t0 + MIN)], [{ from: t0, to: t0 - 1 }])
+    expect(kept.map(({ timestamp }) => timestamp)).toEqual([t0 - MIN, t0, t0 + MIN])
+  })
+
   it('reaches back to the start without a from', () => {
     const kept = outsideSpans([at(t0 - DAY, MIN), at(t0 + MIN, MIN)], [{ to: t0 }])
     expect(kept.map(({ timestamp }) => timestamp)).toEqual([t0 + MIN])

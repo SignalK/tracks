@@ -214,7 +214,9 @@ export interface TrackStore {
    * cannot delete. A delete moves rows into the bin rather than removing them,
    * and each of these resolves once committed, like `storeImport`.
    *
-   * `binRecorded` moves a vessel's positions recorded within `[from, to]`;
+   * `binRecorded` moves a vessel's positions recorded within `[from, to]`,
+   * those dated after `deletedAt` included, and deletes the span up to
+   * `deletedAt` at most;
    * `binImport` moves an imported track, or only its points within a span.
    */
   binRecorded?(

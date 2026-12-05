@@ -3291,7 +3291,7 @@ export class SqliteTrackStore implements TrackStore {
       const first = points[0]
       const last = points.at(-1)
       if (first === undefined || last === undefined) continue
-      const { id } = this.binRecorded(context, first.timestamp, last.timestamp, deletedAt, keepEmpty)
+      const { id } = this.binSpan(context, first.timestamp, last.timestamp, deletedAt, keepEmpty)
       if (id !== undefined) binned.push(id)
     }
     this.fill(context, segments)
@@ -3529,7 +3529,7 @@ export class SqliteTrackStore implements TrackStore {
         const span: Span = [Math.min(first, binned?.from ?? first), Math.max(last, binned?.to ?? last)]
         let entry = binned?.id === undefined ? undefined : { id: binned.id, deletedAt: binned.deletedAt ?? now }
         for (const [from, to] of subtractSpans(span, replaced)) {
-          const { id } = this.binRecorded(context, from, to, now, state.keepEmpty, entry)
+          const { id } = this.binSpan(context, from, to, now, state.keepEmpty, entry)
           if (id !== undefined && id !== entry?.id) entry = { id, deletedAt: now }
         }
         binned = { ...(entry === undefined ? {} : entry), from: span[0], to: span[1] }
@@ -3675,6 +3675,36 @@ export class SqliteTrackStore implements TrackStore {
   }
 
   /**
+   * Delete a vessel's recording within `[from, to]`, as `binSpan` moves it.
+   *
+   * The deleted span, which the history import leaves out, ends no later than
+   * `deletedAt`: recording goes on, and what the history holds after it is not
+   * deleted. A span that starts after `deletedAt` therefore ends before it
+   * starts, which leaves nothing out. Positions recorded between `deletedAt`
+   * and this write arrived after the delete and stay, but the positions moved
+   * reach on past this write up to the last one stored, so that a delete also
+   * takes those a source with a wrong clock dated ahead.
+   */
+  binRecorded(
+    context: Context,
+    from: number | undefined,
+    to: number,
+    deletedAt: number,
+    keepEmpty: boolean,
+  ): { id?: number; known: boolean } {
+    const last = this.db
+      .prepare('SELECT timestamp FROM positions WHERE context_id = ? ORDER BY timestamp DESC LIMIT 1')
+      .get(this.idOf(context)) as { timestamp: number } | undefined
+    const spanTo = Math.min(to, deletedAt)
+    const written = Math.max(Date.now(), deletedAt)
+    const through = last !== undefined && last.timestamp > written ? Math.min(to, last.timestamp) : spanTo
+    return this.binSpan(context, from, spanTo, deletedAt, keepEmpty, undefined, through, {
+      after: deletedAt,
+      until: written,
+    })
+  }
+
+  /**
    * Move a vessel's positions recorded within `[from, to]` into the recycle
    * bin, resolving to the entry's id and whether the store held the vessel at
    * all.
@@ -3689,14 +3719,20 @@ export class SqliteTrackStore implements TrackStore {
    * does. It names the entry by its time of deletion as well as its id, since
    * a restore frees the id for the next entry, of any vessel. When the entry
    * is gone, the positions start one of their own.
+   *
+   * `through` moves positions up to a later time than the span ends, without
+   * widening the span the history import leaves out, and `arrived` leaves
+   * those after `after` and up to `until` where they are.
    */
-  binRecorded(
+  private binSpan(
     context: Context,
     from: number | undefined,
     to: number,
     deletedAt: number,
     keepEmpty: boolean,
     entry?: { id: number; deletedAt: number },
+    through = to,
+    arrived = { after: through, until: through },
   ): { id?: number; known: boolean } {
     const known = this.knows(context)
     const lower = from ?? Number.MIN_SAFE_INTEGER
@@ -3718,21 +3754,23 @@ export class SqliteTrackStore implements TrackStore {
         .prepare(
           `INSERT INTO binned_positions (bin_id, context_id, timestamp, lat_e7, lon_e7, s2cell)
            SELECT ?, context_id, timestamp, lat_e7, lon_e7, s2cell FROM positions
-           WHERE context_id = ? AND timestamp >= ? AND timestamp <= ?`,
+           WHERE context_id = ? AND timestamp >= ? AND timestamp <= ? AND NOT (timestamp > ? AND timestamp <= ?)`,
         )
-        .run(id, this.idOf(context), lower, to).changes,
+        .run(id, this.idOf(context), lower, through, arrived.after, arrived.until).changes,
     )
     if (moved === 0 && !keepEmpty && into === undefined) {
       this.db.prepare('DELETE FROM recycle_bin WHERE id = ?').run(id)
       return { known }
     }
     this.db
-      .prepare('DELETE FROM positions WHERE context_id = ? AND timestamp >= ? AND timestamp <= ?')
-      .run(this.idOf(context), lower, to)
+      .prepare(
+        'DELETE FROM positions WHERE context_id = ? AND timestamp >= ? AND timestamp <= ? AND NOT (timestamp > ? AND timestamp <= ?)',
+      )
+      .run(this.idOf(context), lower, through, arrived.after, arrived.until)
     // Only the days at either end keep positions to refine again; those in
     // between are empty now, and their significant positions go with them.
     if (moved > 0) {
-      this.invalidateLevels(context, lower, to)
+      this.invalidateLevels(context, lower, through)
       // One the bin took every position of waits on no day, and no pass
       // comes to it to say so.
       if (!this.knows(context)) {
