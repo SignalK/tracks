@@ -574,8 +574,11 @@ export function createTrackProvider(deps: TrackProviderDeps): TrackProvider {
    * Move a vessel's recording within the span to the recycle bin, resolving
    * false for a vessel the store does not know and no import could bring.
    *
-   * `to` is the moment of the delete, never the end of time: recording goes
-   * on, and what it records afterwards is a new track, not a deleted one.
+   * The span ends at the moment of the delete, or at the last position stored
+   * if one is dated later, never at the end of time: recording goes on, and
+   * what it records afterwards is a new track, not a deleted one. A position
+   * dated after now was stored before the delete all the same, by a source
+   * whose clock is wrong, and has to be deletable like any other.
    */
   const deleteRecorded = async (
     context: string,
@@ -583,7 +586,8 @@ export function createTrackProvider(deps: TrackProviderDeps): TrackProvider {
     to: number | undefined,
   ): Promise<boolean> => {
     const now = Date.now()
-    const end = Math.min(to ?? now, now)
+    const last = (await deps.store()?.timeExtent?.(context).catch(unknownAs(undefined)))?.last
+    const end = Math.min(to ?? Number.POSITIVE_INFINITY, Math.max(now, last ?? now))
     const importable = await deps.importable(context)
     // A span that starts after now holds nothing anyone recorded yet.
     const keepEmpty = importable && (from === undefined || from <= end)

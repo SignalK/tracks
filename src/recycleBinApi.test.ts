@@ -34,6 +34,20 @@ const seedFour = (h: TestHarness, context = SELF_CONTEXT) =>
     [t0, t0 + MINUTE, t0 + 2 * MINUTE, t0 + 3 * MINUTE],
   )
 
+/** The four fixes of seedFour, and one more dated decades ahead by a source with a wrong clock. */
+const seedWithWrongClock = (h: TestHarness, wrongClock: number) =>
+  h.seedTrack(
+    SELF_CONTEXT,
+    [
+      [60, 24],
+      [60.01, 24],
+      [60.02, 24],
+      [60.03, 24],
+      [60.04, 24],
+    ],
+    [t0, t0 + MINUTE, t0 + 2 * MINUTE, t0 + 3 * MINUTE, wrongClock],
+  )
+
 const timesOf = async (provider: TrackApi, context: string) => {
   const { features } = await provider.getTracks({ ...lastHours, contexts: [context], times: true })
   return features.flatMap(({ properties }) => (properties.coordTimes ?? []).flat())
@@ -99,6 +113,29 @@ describe('deleting recorded tracks', () => {
       await request(h.app).get('/signalk/v1/api/vessels/self/track').expect(404)
       h.emit(SELF_CONTEXT, [61, 25], Date.now() + 1000)
       await expect.poll(() => timesOf(provider, SELF_CONTEXT)).toHaveLength(1)
+    }))
+
+  it('deletes a position dated after now with the whole track', () =>
+    withHarness(async (h) => {
+      const wrongClock = Date.UTC(2063, 11, 22)
+      seedWithWrongClock(h, wrongClock)
+      const provider = providerOf(h)
+      expect(await provider.deleteTrack(`recorded:${SELF_CONTEXT}`)).toBe(true)
+      await request(h.app).get('/signalk/v1/api/vessels/self/track').expect(404)
+      const bin = await request(h.app).get('/plugins/tracks/recycle-bin').expect(200)
+      expect(bin.body).toMatchObject([{ pointCount: 5, to: iso(wrongClock) }])
+    }))
+
+  it('deletes a position dated after now in a span that reaches it, and no further', () =>
+    withHarness(async (h) => {
+      const wrongClock = Date.UTC(2063, 11, 22)
+      seedWithWrongClock(h, wrongClock)
+      const provider = providerOf(h)
+      const span = { from: instant(Date.now()), to: instant(Date.UTC(2100, 0, 1)) }
+      expect(await provider.deleteTrackSpan(`recorded:${SELF_CONTEXT}`, span)).toBe(true)
+      expect(await timesOf(provider, SELF_CONTEXT)).toHaveLength(4)
+      const bin = await request(h.app).get('/plugins/tracks/recycle-bin').expect(200)
+      expect(bin.body).toMatchObject([{ pointCount: 1, to: iso(wrongClock) }])
     }))
 
   it('answers false for a vessel nobody has a track of', () =>
