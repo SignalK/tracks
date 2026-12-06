@@ -137,6 +137,14 @@ describe('StateGate', () => {
       expect(status).toContain('2')
     })
 
+    it('says the vessel lies still when the state was detected, not reported', () => {
+      const g = gate()
+      g.accept(SELF, 'moored', true)
+      expect(g.status()).toBe(
+        'Not recording: no navigation.state is set and the vessel lies still. 1 position(s) skipped.',
+      )
+    })
+
     it('stops reporting once the vessel moves again', () => {
       const g = gate()
       g.accept(SELF, 'moored')

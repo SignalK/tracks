@@ -43,6 +43,8 @@ export class StateGate {
   private readonly selfContext: string
   /** Last state seen, for the plugin status line. */
   private lastState: string | undefined
+  /** Whether the last state came from {@link StationaryDetector} rather than navigation.state. */
+  private lastDetected = false
   private pausedCount = 0
 
   constructor(selfContext: string, pauseStates: readonly string[]) {
@@ -60,13 +62,15 @@ export class StateGate {
    *
    * `state` is whatever `navigation.state` currently reads, or undefined when
    * the vessel does not report it. Undefined records: a boat with no state at
-   * all must not silently stop being tracked.
+   * all must not silently stop being tracked. `detected` says the state was
+   * judged from the vessel lying still, not reported.
    */
-  accept(context: Context, state: string | undefined): boolean {
+  accept(context: Context, state: string | undefined, detected = false): boolean {
     if (!this.enabled || context !== this.selfContext) {
       return true
     }
     this.lastState = state
+    this.lastDetected = detected
     if (state !== undefined && this.pauseStates.has(state)) {
       this.pausedCount++
       return false
@@ -97,12 +101,16 @@ export class StateGate {
     if (!this.pauseStates.has(this.lastState)) {
       return undefined
     }
-    return `Not recording: navigation.state is '${this.lastState}'. ${this.pausedCount} position(s) skipped.`
+    const why = this.lastDetected
+      ? 'no navigation.state is set and the vessel lies still'
+      : `navigation.state is '${this.lastState}'`
+    return `Not recording: ${why}. ${this.pausedCount} position(s) skipped.`
   }
 
   /** Forget what was seen; used when the plugin restarts. */
   clear(): void {
     this.lastState = undefined
+    this.lastDetected = false
     this.pausedCount = 0
   }
 }

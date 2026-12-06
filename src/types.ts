@@ -116,6 +116,8 @@ export interface HistoryImportState {
   paused?: number
   /** Set while the run could not read `navigation.state` from history, and imported paused time too. */
   stateUnreadable?: boolean
+  /** How many positions this run left out because the vessel lay still where history holds no state. */
+  stationary?: number
 }
 
 /**

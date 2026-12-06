@@ -89,6 +89,8 @@ back.
 | Simplify stored tracks older than a day to this many metres | How much the daily simplification may move the line. 0 turns it off. | 0.5 m                          |
 | Discard positions implying a speed above this (knots)       | The glitch filter. 0 records everything.                             | 100                            |
 | Pause recording while navigation.state is one of            | The states in which the own vessel is not recorded.                  | moored, not-under-way, aground |
+| Count the vessel as moored while it lies still…             | For a boat without `navigation.state`: pauses it in its berth.       | Off                            |
+| Typical position noise while lying still (metres)           | How far the positions of a boat lying still stray.                   | 2                              |
 | Own vessel resolution by navigation.state                   | A different resolution for each state.                               | every second while anchored    |
 | Resolution for other vessels                                | The resolution for AIS targets.                                      | the track resolution           |
 | Danger zone: Days to keep the own vessel's track            | Deletes older own positions for good, no recycle bin. 0 keeps them.  | 0                              |
@@ -112,7 +114,8 @@ The plugin's configuration page explains each setting.
   new ones.
 - **Pausing and the finer recording at anchor need `navigation.state`**, from
   [signalk-autostate](https://github.com/meri-imperiumi/signalk-autostate) or set by hand. Without
-  it, the boat is always recorded at the track resolution. AIS targets are never paused.
+  it, the boat is always recorded at the track resolution, unless **Count the vessel as moored
+  while it lies still** is on. AIS targets are never paused.
 - **Several position sources.** If no source priority is set for `navigation.position`, the fixes
   of several receivers can end up in the track and make it zigzag. The plugin then says so in its
   status on the server dashboard. Set a source priority in the server settings.

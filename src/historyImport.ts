@@ -1,5 +1,6 @@
 import { outsideSpans } from './recycleBin.js'
 import { fillGaps, MIN_FILLED_GAP_MS } from './utils.js'
+import { StationaryDetector } from './stationary.js'
 import type { DeletedSpan, HistoryImportState, TimedPosition } from './types.js'
 
 /**
@@ -67,6 +68,11 @@ export interface PauseDeps {
   states: (from: number, to: number, seconds: number) => Promise<TimedState[]>
   /** Whether live recording pauses in `state`. */
   pauses: (state: string) => boolean
+  /**
+   * Leave out, where history holds no state, the time the vessel lay still
+   * within this many metres, as live recording does; see stationary.ts.
+   */
+  stationaryNoise?: number
 }
 
 export const DAY_MS = 24 * 60 * 60 * 1000
@@ -290,12 +296,14 @@ export async function importDay(
   deps: Pick<HistoryImportDeps, 'history' | 'stored' | 'deleted' | 'pause'>,
   inGap = false,
   dayState?: DayState,
+  stationary?: StationaryDetector,
 ): Promise<DayImport> {
   const around = await deps.stored(from - MIN_FILLED_GAP_MS, to + MIN_FILLED_GAP_MS)
   const stored = inGap ? around.filter(({ timestamp }) => timestamp >= from) : around
   const recordable = freeWindows(stored, from, to, MIN_FILLED_GAP_MS)
   if (recordable.length === 0) {
-    return { runs: [], inGap: false, paused: 0 }
+    stationary?.reset()
+    return { runs: [], inGap: false, paused: 0, stationary: 0 }
   }
   const goesOn = recordable.at(-1)!.to === to
   const pause = deps.pause && (await pausedOver(from, to, deps.pause, dayState))
@@ -303,10 +311,12 @@ export async function importDay(
   const length = (windows: { from: number; to: number }[]) =>
     windows.reduce((sum, window) => sum + window.to - window.from, 0)
   const paused = length(recordable) - length(free)
+  let still = 0
   const result = (runs: TimedPosition[][]): DayImport => ({
     runs,
     inGap: goesOn,
     paused,
+    stationary: still,
     ...(pause ? { state: pause.state } : {}),
     ...(pause?.unreadable ? { stateUnreadable: true } : {}),
   })
@@ -336,6 +346,18 @@ export async function importDay(
   if (pause) {
     points = outsideSpans(points, pause.spans)
   }
+  if (stationary) {
+    if (pause?.stateless) {
+      points.sort((a, b) => a.timestamp - b.timestamp)
+      const moving = points.filter(
+        ({ timestamp, position }) => !stationary.observe(timestamp, position, () => undefined),
+      )
+      still = points.length - moving.length
+      points = moving
+    } else {
+      stationary.reset()
+    }
+  }
   // Asked after the provider, whose reads can take minutes: a span deleted
   // meanwhile stays deleted too.
   const visible = outsideSpans(points, await deps.deleted()).sort((a, b) => a.timestamp - b.timestamp)
@@ -354,6 +376,8 @@ export interface DayImport {
   inGap: boolean
   /** How long the day was left out as paused, in milliseconds. */
   paused: number
+  /** How many positions the day left out because the vessel lay still. */
+  stationary: number
   /** The state in force where the day ends, once the day read it. */
   state?: DayState
   /** Set when history could not answer for the state, and the day was imported whole. */
@@ -374,15 +398,19 @@ async function pausedOver(
   to: number,
   pause: PauseDeps,
   dayState: DayState | undefined,
-): Promise<{ spans: { from: number; to: number }[]; state?: DayState; unreadable?: true }> {
+): Promise<{ spans: { from: number; to: number }[]; state?: DayState; unreadable?: true; stateless?: true }> {
   const before = from - STATE_SECONDS * 1000
   try {
     const carried = dayState?.known ? dayState.state : await stateBefore(before, pause)
     const rows = await pause.states(before, to, STATE_SECONDS)
     const { spans, last } = pausedSpans(rows, from, to, STATE_SECONDS, carried, pause.pauses)
-    return { spans, state: { known: true, ...(last === undefined ? {} : { state: last }) } }
+    return {
+      spans,
+      state: { known: true, ...(last === undefined ? {} : { state: last }) },
+      ...(carried === undefined && rows.length === 0 ? { stateless: true as const } : {}),
+    }
   } catch {
-    return { spans: [], unreadable: true }
+    return { spans: [], unreadable: true, stateless: true }
   }
 }
 
@@ -440,6 +468,8 @@ export async function runHistoryImport(
   // Carried from one day to the next within a run only; a day that did not
   // read the state leaves the next to look back for it.
   let dayState: DayState = { known: false }
+  const noise = deps.pause?.stationaryNoise
+  const stationary = noise === undefined ? undefined : new StationaryDetector(noise)
   try {
     if (current.nextDay === undefined) {
       // Not from the epoch with a retention set: what lies before its cutoff
@@ -464,11 +494,12 @@ export async function runHistoryImport(
         current = { ...current, nextDay: firstKept() }
         delete current.inGap
         dayState = { known: false }
+        stationary?.reset()
         continue
       }
       const from = current.nextDay!
       const to = Math.min(from + DAY_MS, current.startedAt)
-      const day = await importDay(from, to, deps, current.inGap === true, dayState)
+      const day = await importDay(from, to, deps, current.inGap === true, dayState, stationary)
       dayState = day.state ?? { known: false }
       // The day starts before the cutoff on the first day kept, and the
       // next prune would delete what lies before it.
@@ -484,6 +515,9 @@ export async function runHistoryImport(
         filled: current.filled + day.runs.reduce((sum, run) => sum + run.length, 0),
         ...(day.paused > 0 || current.paused !== undefined ? { paused: (current.paused ?? 0) + day.paused } : {}),
         ...(day.stateUnreadable || current.stateUnreadable ? { stateUnreadable: true } : {}),
+        ...(day.stationary > 0 || current.stationary !== undefined
+          ? { stationary: (current.stationary ?? 0) + day.stationary }
+          : {}),
       }
       delete next.inGap
       await advance(day.inGap ? { ...next, inGap: true } : next, day.runs, current.inGap === true ? from : undefined)
@@ -522,8 +556,9 @@ export function importStatus(state: HistoryImportState, running: boolean): strin
     state.paused === undefined
       ? ''
       : `, ${(state.paused / DAY_MS).toFixed(1)} days left out as paused by navigation.state`
+  const still = state.stationary === undefined ? '' : `, ${state.stationary} positions left out as lying still`
   const unreadable = state.stateUnreadable
     ? '. navigation.state could not be read from history, so paused time is imported too'
     : ''
-  return `Importing history: ${share}% done, up to ${day}, ${state.filled} positions filled${paused}${unreadable}`
+  return `Importing history: ${share}% done, up to ${day}, ${state.filled} positions filled${paused}${still}${unreadable}`
 }

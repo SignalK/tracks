@@ -29,6 +29,7 @@ import { importStatus, runHistoryImport } from './historyImport.js'
 import type { TimedState } from './historyImport.js'
 import { SourceWatch } from './sourceWatch.js'
 import { DEFAULT_PAUSE_STATES, PAUSABLE_STATES, StateGate } from './stateGate.js'
+import { DEFAULT_STATIONARY_NOISE_METRES, HEADING_FRESH_MS, StationaryDetector } from './stationary.js'
 import { fromGpx, GpxTrackWriter, toGpx } from './gpx.js'
 import { fromGpxTrack, isImportedId } from './importedTracks.js'
 import { readSlice, readText, UploadTooLargeError, UploadTypeError } from './upload.js'
@@ -228,6 +229,10 @@ interface TracksPluginConfig {
   pauseWhenState?: string[]
   /** Milliseconds between recorded fixes of the own vessel per navigation.state. */
   stateResolutions?: { state?: unknown; resolution?: unknown }[]
+  /** Whether the own vessel counts as moored while it lies still and reports no navigation.state. */
+  detectStationary?: boolean
+  /** The radius, in metres, the own vessel's positions stay within while it lies still. */
+  stationaryNoiseMetres?: number
   /** Milliseconds between recorded fixes of other vessels; `resolution` when unset. */
   otherVesselsResolution?: number
   /** Metres a stored position older than a day may lie off its track and be deleted. 0 deletes none. */
@@ -517,6 +522,7 @@ const historyImportJson = (state: HistoryImportState, running: boolean) => {
     ...(state.error === undefined ? {} : { error: state.error }),
     ...(state.paused === undefined ? {} : { paused: state.paused }),
     ...(state.stateUnreadable ? { stateUnreadable: true } : {}),
+    ...(state.stationary === undefined ? {} : { stationary: state.stationary }),
   }
 }
 
@@ -604,6 +610,8 @@ export default function ThePlugin(app: App): Plugin {
   const sourceWatch = new SourceWatch()
   let glitchFilter = new GlitchFilter({ maxSpeedKnots: DEFAULT_MAX_SPEED_KNOTS })
   let stateGate = new StateGate(app.selfContext, DEFAULT_PAUSE_STATES)
+  /** Set while lying still counts as moored for a vessel without navigation.state. */
+  let stationary: StationaryDetector | undefined
   /** The own vessel's recording spacing per navigation.state, in ms. */
   let stateResolutions = new Map<string, number>()
   let otherVesselsResolution: number | undefined
@@ -666,6 +674,7 @@ export default function ThePlugin(app: App): Plugin {
     // The gate the plugin started with: a change of settings restarts the
     // plugin, and with it the import.
     const gate = stateGate
+    const stillNoise = stationary?.noise
     void runHistoryImport(state, {
       history: (from, to, seconds) => importedHistory(app, state.context, from, to, seconds),
       stored: async (from, to) =>
@@ -688,6 +697,7 @@ export default function ThePlugin(app: App): Plugin {
               states: async (from, to, seconds) =>
                 historyStates(await readHistory(app, stateQuery(state.context, from, to, seconds))),
               pauses: (value) => gate.pauses(value),
+              ...(stillNoise === undefined ? {} : { stationaryNoise: stillNoise }),
             },
           }
         : {}),
@@ -716,6 +726,17 @@ export default function ThePlugin(app: App): Plugin {
     if (s && typeof s === 'object' && 'value' in s) {
       const { value } = s as { value?: unknown }
       return typeof value === 'string' ? value : undefined
+    }
+    return undefined
+  }
+
+  /** The own vessel's heading in radians, when one was reported within {@link HEADING_FRESH_MS}. */
+  function getVesselHeading(): number | undefined {
+    for (const path of ['navigation.headingTrue', 'navigation.headingMagnetic']) {
+      const h = app.getSelfPath(path) as { value?: unknown; timestamp?: unknown } | undefined
+      if (typeof h?.value !== 'number') continue
+      const at = typeof h.timestamp === 'string' ? Date.parse(h.timestamp) : Number.NaN
+      if (Number.isNaN(at) || Math.abs(Date.now() - at) <= HEADING_FRESH_MS) return h.value
     }
     return undefined
   }
@@ -765,6 +786,11 @@ export default function ThePlugin(app: App): Plugin {
         app.selfContext,
         Array.isArray(config.pauseWhenState) ? config.pauseWhenState : DEFAULT_PAUSE_STATES,
       )
+      const stillNoise = toNumber(config.stationaryNoiseMetres) ?? DEFAULT_STATIONARY_NOISE_METRES
+      stationary =
+        config.detectStationary === true && stateGate.pauses('moored') && stillNoise > 0
+          ? new StationaryDetector(stillNoise)
+          : undefined
 
       // getDataDirPath is what makes the file the server's to manage: backed up
       // and removed with the plugin. Every server that can load this plugin
@@ -851,7 +877,14 @@ export default function ThePlugin(app: App): Plugin {
           // rarely, and the current value is what matters at the moment a
           // position arrives.
           const state = getVesselState()
-          if (!stateGate.accept(update.context, state)) {
+          // Judged on arrival time: a source with a wrong clock must not
+          // stretch or shrink the windows.
+          const still =
+            stationary !== undefined && update.context === app.selfContext && state === undefined
+              ? stationary.observe(Date.now(), position, getVesselHeading)
+              : false
+          if (state !== undefined && update.context === app.selfContext) stationary?.reset()
+          if (!stateGate.accept(update.context, still ? 'moored' : state, still)) {
             return
           }
           // Filtered here rather than in each store: both would otherwise need
@@ -1006,6 +1039,7 @@ export default function ThePlugin(app: App): Plugin {
       sourceWatch.clear()
       glitchFilter.clear()
       stateGate.clear()
+      stationary = undefined
       // Release the file handle a sqlite store holds, so a plugin restart does
       // not leak it and the WAL gets checkpointed.
       //
@@ -2065,6 +2099,21 @@ export default function ThePlugin(app: App): Plugin {
           },
           uniqueItems: true,
           default: DEFAULT_PAUSE_STATES,
+        },
+        detectStationary: {
+          type: 'boolean',
+          title: 'Count the vessel as moored while it lies still and reports no navigation.state',
+          description:
+            "For a boat without signalk-autostate: while no navigation.state is set, the own vessel counts as 'moored' when it has not moved beyond the position noise below, so pausing while moored applies to it too. With a heading, ten minutes of a steady heading (within 5 degrees) and positions within the noise decide; without one, an hour of positions within the noise. A boat swinging at anchor turns with the wind and keeps recording, even when it swings only a few metres; so does one on a mooring buoy. A move of twice the noise resumes recording at once. The history import applies the same rule, from positions alone, where history holds no navigation.state. Off by default: a reported navigation.state is always more reliable.",
+          default: false,
+        },
+        stationaryNoiseMetres: {
+          type: 'number',
+          title: 'Typical position noise while lying still (metres)',
+          description:
+            "The radius that 95 % of the own vessel's positions stay within while it lies still in its berth. 2 m suits a good receiver at 1 Hz; an older one may need more. Too large a value can take a calm anchorage for a berth.",
+          default: DEFAULT_STATIONARY_NOISE_METRES,
+          minimum: 0,
         },
         stateResolutions: {
           type: 'array',
