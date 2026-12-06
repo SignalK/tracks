@@ -59,18 +59,24 @@ export class StationaryDetector {
       // A clock that went back leaves windows that cannot be judged.
       this.reset()
     }
-    if (this.still && this.centre !== undefined && distance(this.centre, position) > LEAVE_FACTOR * this.noise) {
+    const left = this.still && this.centre !== undefined && distance(this.centre, position) > LEAVE_FACTOR * this.noise
+    if (left) {
       this.still = false
     }
+    // Sampled on whole slots of time rather than from the last sample, so
+    // the same fixes give the same samples whichever fix a read began with:
+    // a repeated history import then judges every fix as the first did.
     const latest = this.samples.at(-1)
-    if (latest === undefined || time - latest.time >= SAMPLE_MS) {
+    if (latest === undefined || Math.floor(time / SAMPLE_MS) !== Math.floor(latest.time / SAMPLE_MS)) {
       this.samples.push({ time, lat: position[0], lon: position[1], heading: heading() })
       while (this.samples.length > 0 && this.samples[0]!.time <= time - POSITION_WINDOW_MS) {
         this.samples.shift()
       }
       this.judge(time)
     }
-    return this.still
+    // The departing fix itself is recorded, though judged among the last
+    // hour's it can read as one stray value.
+    return left ? false : this.still
   }
 
   get isStill(): boolean {
@@ -85,10 +91,16 @@ export class StationaryDetector {
 
   private judge(now: number): void {
     const recent = covering(this.samples, now, HEADING_WINDOW_MS)
-    if (recent !== undefined && recent.every((s) => s.heading !== undefined)) {
-      const headings = recent.map((s) => s.heading!)
-      this.settle(recent, headingRange(headings) < MAX_HEADING_RANGE_DEG)
-      return
+    if (recent !== undefined) {
+      const headings = recent.flatMap((s) => (s.heading === undefined ? [] : [s.heading]))
+      const steady = headingRange(headings) < MAX_HEADING_RANGE_DEG
+      // A heading that turns rules out lying still however few were
+      // reported; one that holds decides only when reported throughout most
+      // of the window, and the hour of positions decides otherwise.
+      if (!steady || headings.length >= (MIN_COVERAGE * HEADING_WINDOW_MS) / SAMPLE_MS) {
+        this.settle(recent, steady)
+        return
+      }
     }
     const hour = covering(this.samples, now, POSITION_WINDOW_MS)
     if (hour !== undefined) {

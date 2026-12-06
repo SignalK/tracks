@@ -107,11 +107,21 @@ describe('StationaryDetector', () => {
     expect(still.some(Boolean)).toBe(false)
   })
 
-  it('falls back to the hour when the heading went stale', () => {
+  it('falls back to the hour when a steady heading is reported only now and then', () => {
     const still = feed(new StationaryDetector(2), {
-      minutes: 30,
+      minutes: 70,
       at: jitter(1.2),
-      heading: (t) => (t % 600 < 300 ? 90 : undefined),
+      heading: (t) => (t % 60 < 10 ? 90 : undefined),
+    })
+    expect(still[30 * 60]).toBe(false)
+    expect(still.slice(61 * 60).every(Boolean)).toBe(true)
+  })
+
+  it('keeps a vessel moving whose heading turns, however rarely it is reported', () => {
+    const still = feed(new StationaryDetector(2), {
+      minutes: 120,
+      at: jitter(1.2),
+      heading: (t) => (t % 60 < 10 ? 90 + 15 * Math.sin((2 * Math.PI * t) / 600) : undefined),
     })
     expect(still.some(Boolean)).toBe(false)
   })
@@ -123,6 +133,17 @@ describe('StationaryDetector', () => {
     expect(detector.observe(12 * MINUTE + SECOND, [60 + 5 * METRE, 24], () => deg(90))).toBe(false)
     // A lone stray fix: back where it lay, it is still again at the next sample.
     expect(detector.observe(12 * MINUTE + 7 * SECOND, [60, 24], () => deg(90))).toBe(true)
+  })
+
+  it('records the departing fix though a window of tight fixes reads it as one stray value', () => {
+    const detector = new StationaryDetector(2)
+    const t0 = 0
+    for (let s = 0; s < 12 * 60; s++) {
+      detector.observe(t0 + s * SECOND, [60 + (s % 2 === 0 ? -0.5 : 0.5) * METRE, 24], () => deg(90))
+    }
+    expect(detector.isStill).toBe(true)
+    // Lands on a new sample slot, so it is judged too.
+    expect(detector.observe(12 * MINUTE + 5 * SECOND, [60 + 4.25 * METRE, 24], () => deg(90))).toBe(false)
   })
 
   it('stays moving while the fixes stay away', () => {
