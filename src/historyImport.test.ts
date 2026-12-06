@@ -778,6 +778,77 @@ describe('runHistoryImport with pause states', () => {
     expect(final.paused).toBeUndefined()
   })
 
+  it('leaves out where the vessel lay still, with stationary detection and no state in history', async () => {
+    // At the berth until 14:00, out until 16:00, back at the berth.
+    const held = [
+      ...atBerth(day0, day0 + 14 * HOUR),
+      ...fixes(day0 + 14 * HOUR, day0 + 16 * HOUR),
+      ...atBerth(day0 + 16 * HOUR, day0 + DAY_MS),
+    ]
+    const { history } = fakeHistory(held)
+    const store = fakeStore()
+    const final = await runHistoryImport(begin(day0 + DAY_MS), {
+      ...store.deps,
+      history,
+      pause: { ...fakeStates([]).pause, stationaryNoise: 2 },
+      stopped: () => false,
+    })
+    const times = store.written.map(({ timestamp }) => timestamp)
+    // The first hour at each berth is what it takes to tell, and stays.
+    const first = times.filter((t) => t < day0 + 14 * HOUR).length
+    expect(first).toBeGreaterThan(HOUR / 1000 - MINUTE / 1000)
+    expect(first).toBeLessThanOrEqual(HOUR / 1000)
+    expect(times.filter((t) => t >= day0 + 14 * HOUR && t < day0 + 16 * HOUR)).toHaveLength((2 * HOUR) / 1000)
+    expect(Math.max(...times)).toBeLessThan(day0 + 17 * HOUR + MINUTE)
+    expect(final.stationary).toBe(DAY_MS / 1000 - times.length)
+  })
+
+  it('writes nothing more when the same berth day is imported again with stationary detection', async () => {
+    const held = [...atBerth(day0, day0 + 14 * HOUR), ...fixes(day0 + 14 * HOUR, day0 + DAY_MS)]
+    const { history } = fakeHistory(held)
+    const store = fakeStore()
+    const deps = {
+      ...store.deps,
+      history,
+      pause: { ...fakeStates([]).pause, stationaryNoise: 2 },
+      stopped: () => false,
+    }
+    await runHistoryImport(begin(day0 + DAY_MS), deps)
+    const first = store.written.length
+    expect(first).toBeLessThan(DAY_MS / 1000 - (10 * HOUR) / 1000)
+    const again = await runHistoryImport(begin(day0 + DAY_MS), deps)
+    expect(store.written).toHaveLength(first)
+    expect(again.filled).toBe(0)
+  })
+
+  it('imports a day whole when history could not answer for the state, with stationary detection', async () => {
+    const { history } = fakeHistory(atBerth(day0, day0 + DAY_MS))
+    const store = fakeStore()
+    const final = await runHistoryImport(begin(day0 + DAY_MS), {
+      ...store.deps,
+      history,
+      pause: { ...fakeStates([], { failing: true }).pause, stationaryNoise: 2 },
+      stopped: () => false,
+    })
+    expect(store.written).toHaveLength(DAY_MS / 1000)
+    expect(final.stateUnreadable).toBe(true)
+    expect(final.stationary).toBeUndefined()
+  })
+
+  it('leaves the detection to the state where history holds one', async () => {
+    const held = atBerth(day0, day0 + DAY_MS)
+    const { history } = fakeHistory(held)
+    const store = fakeStore()
+    const final = await runHistoryImport(begin(day0 + DAY_MS), {
+      ...store.deps,
+      history,
+      pause: { ...fakeStates([{ timestamp: day0 - DAY_MS, state: 'anchored' }]).pause, stationaryNoise: 2 },
+      stopped: () => false,
+    })
+    expect(store.written).toHaveLength(DAY_MS / 1000)
+    expect(final.stationary).toBeUndefined()
+  })
+
   it('imports everything, and says so, when history cannot answer for the state', async () => {
     const { history } = fakeHistory(fixes(day0, day0 + DAY_MS))
     const store = fakeStore()
@@ -819,6 +890,9 @@ describe('importStatus with pause states', () => {
   it('says how much was left out as paused, and when the state could not be read', () => {
     expect(importStatus({ ...state, paused: 3 * DAY_MS }, true)).toBe(
       'Importing history: 40% done, up to 2026-06-05, 1234 positions filled, 3.0 days left out as paused by navigation.state',
+    )
+    expect(importStatus({ ...state, stationary: 5000 }, true)).toBe(
+      'Importing history: 40% done, up to 2026-06-05, 1234 positions filled, 5000 positions left out as lying still',
     )
     expect(importStatus({ ...state, stateUnreadable: true }, true)).toBe(
       'Importing history: 40% done, up to 2026-06-05, 1234 positions filled. navigation.state could not be read from history, so paused time is imported too',

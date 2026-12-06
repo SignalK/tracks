@@ -328,6 +328,39 @@ import brings in everything, and when it could not read it the plugin's status a
 long the import left out, in milliseconds, is `paused` there, and shows in the plugin's status
 while it runs.
 
+### Lying still without `navigation.state`
+
+**Count the vessel as moored while it lies still and reports no navigation.state**, off by
+default, is for a boat with no state source. While no `navigation.state` is set, the own vessel
+counts as `moored`, and pauses if `moored` is in the list above, once it plainly does not move:
+
+- **With a heading** (`navigation.headingTrue`, else `navigation.headingMagnetic`, reported within
+  the last ten seconds): over ten minutes, 95 % of the positions lie within **Typical position
+  noise while lying still** of their median, and the heading stays within 5 degrees, leaving out
+  the outer 2.5 % at either end so one stray value does not count. A steady heading decides only
+  when it was reported for at least half of the ten minutes; one that turns rules lying still out
+  however rarely it was reported.
+- **Otherwise**: over an hour, 95 % of the positions lie within that noise.
+
+The heading is what tells a berth from an anchorage. On one boat's month of 1 Hz data, ten minutes
+of positions in a berth and at a calm anchor overlapped, while the heading moved 1.3 to 4.5
+degrees in the berth and 12 to 59 at anchor, also on days it swung only 10 to 15 m. The first rule
+took 97.5 % of the berth's ten-minute windows for still and none at anchor or under way; the
+hour of positions alone 95 % and none. A mooring buoy swings like an anchor and stays recorded.
+
+A fix more than twice the noise from where the vessel lay resumes recording with that fix, and a
+lone stray one pauses again at the next judgement, five seconds later. The noise depends on the
+receiver: 2 m suits a good one at 1 Hz. Too large a value can take a calm anchorage for a berth.
+The windows run on the time fixes arrive, so a source with a wrong clock cannot stretch them, and
+a reported `navigation.state` always wins.
+
+The history import applies the hour of positions, as it reads no heading, to the days the
+provider holds no state for; a day whose state it could not read is imported whole. It judges each
+stretch it reads on the hour of history before it as well, so importing the same days again writes
+nothing the first import left out. It counts what it left out as `stationary` in
+`GET /plugins/tracks/history-import` and the plugin's status. The first hour at a berth is what it
+takes to tell, so that hour is imported.
+
 ## Resolution by state
 
 The own vessel can be recorded at a different spacing for each `navigation.state`, finer or

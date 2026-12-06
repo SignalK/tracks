@@ -478,6 +478,43 @@ describe('the own vessel at anchor', () => {
   })
 })
 
+describe('the own vessel lying still without navigation.state', () => {
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  for (const detectStationary of [true, false]) {
+    it(`${detectStationary ? 'stops' : 'keeps'} recording once ten minutes of a steady heading show it in its berth`, async () => {
+      vi.useFakeTimers({ toFake: ['Date'] })
+      const { app, emit } = createApp(dir)
+      app.getSelfPath = (path?: string): unknown => (path === 'navigation.headingTrue' ? { value: 1.5 } : undefined)
+      const plugin = ThePlugin(app)
+      try {
+        await plugin.start({ resolution: 0, detectStationary })
+        const t0 = Date.now()
+        const minutes = 15
+        for (let s = 0; s < minutes * 60; s++) {
+          vi.setSystemTime(t0 + s * 1000)
+          emit(SELF_CONTEXT, [60 + (s % 2) * 1e-5, 24], t0 + s * 1000)
+        }
+        const kept = (await plugin.getTracks()?.get(SELF_CONTEXT as never))?.length ?? 0
+        if (detectStationary) {
+          expect(kept).toBeGreaterThan(9 * 60)
+          expect(kept).toBeLessThanOrEqual(11 * 60)
+        } else {
+          expect(kept).toBe(minutes * 60)
+        }
+        // Leaving the berth resumes at once.
+        vi.setSystemTime(t0 + minutes * 60 * 1000)
+        emit(SELF_CONTEXT, [60 + 10e-5, 24], t0 + minutes * 60 * 1000)
+        await expect(plugin.getTracks()?.get(SELF_CONTEXT as never)).resolves.toHaveLength(kept + 1)
+      } finally {
+        await plugin.stop()
+      }
+    })
+  }
+})
+
 describe('refining levels', () => {
   const timers = ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] as const
   afterEach(() => {
