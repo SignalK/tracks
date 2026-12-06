@@ -337,8 +337,10 @@ counts as `moored`, and pauses if `moored` is in the list above, once it plainly
 - **With a heading** (`navigation.headingTrue`, else `navigation.headingMagnetic`, reported within
   the last ten seconds): over ten minutes, 95 % of the positions lie within **Typical position
   noise while lying still** of their median, and the heading stays within 5 degrees, leaving out
-  the outer 2.5 % at either end so one stray value does not count.
-- **Without one**: over an hour, 95 % of the positions lie within that noise.
+  the outer 2.5 % at either end so one stray value does not count. A steady heading decides only
+  when it was reported for at least half of the ten minutes; one that turns rules lying still out
+  however rarely it was reported.
+- **Otherwise**: over an hour, 95 % of the positions lie within that noise.
 
 The heading is what tells a berth from an anchorage. On one boat's month of 1 Hz data, ten minutes
 of positions in a berth and at a calm anchor overlapped, while the heading moved 1.3 to 4.5
@@ -353,7 +355,9 @@ The windows run on the time fixes arrive, so a source with a wrong clock cannot 
 a reported `navigation.state` always wins.
 
 The history import applies the hour of positions, as it reads no heading, to the days the
-provider holds no state for, and counts what it left out as `stationary` in
+provider holds no state for; a day whose state it could not read is imported whole. It judges each
+stretch it reads on the hour of history before it as well, so importing the same days again writes
+nothing the first import left out. It counts what it left out as `stationary` in
 `GET /plugins/tracks/history-import` and the plugin's status. The first hour at a berth is what it
 takes to tell, so that hour is imported.
 

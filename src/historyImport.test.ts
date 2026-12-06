@@ -803,6 +803,38 @@ describe('runHistoryImport with pause states', () => {
     expect(final.stationary).toBe(DAY_MS / 1000 - times.length)
   })
 
+  it('writes nothing more when the same berth day is imported again with stationary detection', async () => {
+    const held = [...atBerth(day0, day0 + 14 * HOUR), ...fixes(day0 + 14 * HOUR, day0 + DAY_MS)]
+    const { history } = fakeHistory(held)
+    const store = fakeStore()
+    const deps = {
+      ...store.deps,
+      history,
+      pause: { ...fakeStates([]).pause, stationaryNoise: 2 },
+      stopped: () => false,
+    }
+    await runHistoryImport(begin(day0 + DAY_MS), deps)
+    const first = store.written.length
+    expect(first).toBeLessThan(DAY_MS / 1000 - (10 * HOUR) / 1000)
+    const again = await runHistoryImport(begin(day0 + DAY_MS), deps)
+    expect(store.written).toHaveLength(first)
+    expect(again.filled).toBe(0)
+  })
+
+  it('imports a day whole when history could not answer for the state, with stationary detection', async () => {
+    const { history } = fakeHistory(atBerth(day0, day0 + DAY_MS))
+    const store = fakeStore()
+    const final = await runHistoryImport(begin(day0 + DAY_MS), {
+      ...store.deps,
+      history,
+      pause: { ...fakeStates([], { failing: true }).pause, stationaryNoise: 2 },
+      stopped: () => false,
+    })
+    expect(store.written).toHaveLength(DAY_MS / 1000)
+    expect(final.stateUnreadable).toBe(true)
+    expect(final.stationary).toBeUndefined()
+  })
+
   it('leaves the detection to the state where history holds one', async () => {
     const held = atBerth(day0, day0 + DAY_MS)
     const { history } = fakeHistory(held)

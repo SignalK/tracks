@@ -1,6 +1,6 @@
 import { outsideSpans } from './recycleBin.js'
 import { fillGaps, MIN_FILLED_GAP_MS } from './utils.js'
-import { StationaryDetector } from './stationary.js'
+import { POSITION_WINDOW_MS, SAMPLE_MS, StationaryDetector } from './stationary.js'
 import type { DeletedSpan, HistoryImportState, TimedPosition } from './types.js'
 
 /**
@@ -76,6 +76,9 @@ export interface PauseDeps {
 }
 
 export const DAY_MS = 24 * 60 * 60 * 1000
+
+/** History read before a span to judge its first fixes on a whole window, with a slot to spare. */
+const STATIONARY_LOOKBACK_MS = POSITION_WINDOW_MS + SAMPLE_MS
 
 /**
  * The finest bucket the History API can ask for, in seconds: it takes whole
@@ -296,13 +299,11 @@ export async function importDay(
   deps: Pick<HistoryImportDeps, 'history' | 'stored' | 'deleted' | 'pause'>,
   inGap = false,
   dayState?: DayState,
-  stationary?: StationaryDetector,
 ): Promise<DayImport> {
   const around = await deps.stored(from - MIN_FILLED_GAP_MS, to + MIN_FILLED_GAP_MS)
   const stored = inGap ? around.filter(({ timestamp }) => timestamp >= from) : around
   const recordable = freeWindows(stored, from, to, MIN_FILLED_GAP_MS)
   if (recordable.length === 0) {
-    stationary?.reset()
     return { runs: [], inGap: false, paused: 0, stationary: 0 }
   }
   const goesOn = recordable.at(-1)!.to === to
@@ -333,10 +334,31 @@ export async function importDay(
       spans.push({ ...span })
     }
   }
+  // Only where history holds no state at all: a state it could not read
+  // may still be one, and imports the day whole.
+  const noise = pause?.stateless ? deps.pause?.stationaryNoise : undefined
   let points: TimedPosition[] = []
   for (const span of spans) {
-    for (const point of await deps.history(span.from, span.to, FINEST_SECONDS)) {
-      if (point.timestamp >= span.from && point.timestamp < span.to) {
+    const read = (await deps.history(span.from, span.to, FINEST_SECONDS)).filter(
+      ({ timestamp }) => timestamp >= span.from && timestamp < span.to,
+    )
+    if (noise === undefined) {
+      points.push(...read)
+      continue
+    }
+    // Judged on the hour of history before the span as well, read again
+    // rather than carried, so that a later import of the same day, whose
+    // spans begin where this one stopped writing, judges each fix alike.
+    const detector = new StationaryDetector(noise)
+    const before = span.from - STATIONARY_LOOKBACK_MS
+    const byTime = (a: TimedPosition, b: TimedPosition) => a.timestamp - b.timestamp
+    for (const { timestamp, position } of (await deps.history(before, span.from, FINEST_SECONDS)).sort(byTime)) {
+      if (timestamp >= before && timestamp < span.from) detector.observe(timestamp, position, () => undefined)
+    }
+    for (const point of read.sort(byTime)) {
+      if (detector.observe(point.timestamp, point.position, () => undefined)) {
+        still++
+      } else {
         points.push(point)
       }
     }
@@ -345,18 +367,6 @@ export async function importDay(
   // a paused one between two free windows.
   if (pause) {
     points = outsideSpans(points, pause.spans)
-  }
-  if (stationary) {
-    if (pause?.stateless) {
-      points.sort((a, b) => a.timestamp - b.timestamp)
-      const moving = points.filter(
-        ({ timestamp, position }) => !stationary.observe(timestamp, position, () => undefined),
-      )
-      still = points.length - moving.length
-      points = moving
-    } else {
-      stationary.reset()
-    }
   }
   // Asked after the provider, whose reads can take minutes: a span deleted
   // meanwhile stays deleted too.
@@ -410,7 +420,7 @@ async function pausedOver(
       ...(carried === undefined && rows.length === 0 ? { stateless: true as const } : {}),
     }
   } catch {
-    return { spans: [], unreadable: true, stateless: true }
+    return { spans: [], unreadable: true }
   }
 }
 
@@ -468,8 +478,6 @@ export async function runHistoryImport(
   // Carried from one day to the next within a run only; a day that did not
   // read the state leaves the next to look back for it.
   let dayState: DayState = { known: false }
-  const noise = deps.pause?.stationaryNoise
-  const stationary = noise === undefined ? undefined : new StationaryDetector(noise)
   try {
     if (current.nextDay === undefined) {
       // Not from the epoch with a retention set: what lies before its cutoff
@@ -494,12 +502,11 @@ export async function runHistoryImport(
         current = { ...current, nextDay: firstKept() }
         delete current.inGap
         dayState = { known: false }
-        stationary?.reset()
         continue
       }
       const from = current.nextDay!
       const to = Math.min(from + DAY_MS, current.startedAt)
-      const day = await importDay(from, to, deps, current.inGap === true, dayState, stationary)
+      const day = await importDay(from, to, deps, current.inGap === true, dayState)
       dayState = day.state ?? { known: false }
       // The day starts before the cutoff on the first day kept, and the
       // next prune would delete what lies before it.
