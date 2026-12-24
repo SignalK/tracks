@@ -3918,16 +3918,23 @@ export class SqliteTrackStore implements TrackStore {
     return true
   }
 
-  /** Entries still in the recycle bin, newest delete first. */
+  /**
+   * Entries still in the recycle bin, newest delete first.
+   *
+   * An entry's `to` reaches its last binned position: a recorded span ends at
+   * the moment of the delete for the history import, but the delete also took
+   * the positions dated after it, and the bin shows what it holds.
+   */
   binEntries(): BinEntry[] {
     const rows = this.db
       .prepare(
         `SELECT bin.*,
            (SELECT COUNT(*) FROM binned_positions WHERE bin_id = bin.id)
-           + (SELECT COUNT(*) FROM binned_imported_points WHERE bin_id = bin.id) AS point_count
+           + (SELECT COUNT(*) FROM binned_imported_points WHERE bin_id = bin.id) AS point_count,
+           (SELECT MAX(timestamp) FROM binned_positions WHERE bin_id = bin.id) AS last_binned
          FROM recycle_bin AS bin WHERE purged = 0 ORDER BY deleted_at DESC, id DESC`,
       )
-      .all() as unknown as (BinRow & { point_count: number })[]
+      .all() as unknown as (BinRow & { point_count: number; last_binned: number | null })[]
     return rows.map((row) => ({
       id: row.id,
       ...(row.context === null ? {} : { context: row.context }),
@@ -3935,7 +3942,7 @@ export class SqliteTrackStore implements TrackStore {
       ...(row.name === null ? {} : { name: row.name }),
       whole: row.whole === 1,
       ...(row.span_from === null ? {} : { from: row.span_from }),
-      ...(row.span_to === null ? {} : { to: row.span_to }),
+      ...(row.span_to === null ? {} : { to: Math.max(row.span_to, row.last_binned ?? row.span_to) }),
       deletedAt: row.deleted_at,
       pointCount: row.point_count,
     }))
