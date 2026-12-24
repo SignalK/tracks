@@ -4499,7 +4499,7 @@ describe('history import', () => {
     store.newPosition(ctx, [60, 24.02], wrongClock)
     store.binRecorded(ctx, undefined, Number.POSITIVE_INFINITY, deletedAt, false)
     expect(store.deletedSpans()).toEqual([{ context: ctx, to: deletedAt }])
-    expect(store.binEntries()).toMatchObject([{ pointCount: 2 }])
+    expect(store.binEntries()).toMatchObject([{ pointCount: 2, to: wrongClock }])
     await expect(store.timeExtent(ctx)).resolves.toEqual({ first: deletedAt + 500, last: deletedAt + 500 })
     store.close()
   })
@@ -4512,7 +4512,8 @@ describe('history import', () => {
     store.newPosition(ctx, [60, 24.02], wrongClock)
     store.binRecorded(ctx, deletedAt + 60_000, Date.UTC(2100, 0, 1), deletedAt, false)
     expect(store.deletedSpans()).toEqual([{ context: ctx, from: deletedAt + 60_000, to: deletedAt }])
-    expect(store.binEntries()).toMatchObject([{ pointCount: 1 }])
+    // The bin shows the part it holds, not the span the history import leaves out.
+    expect(store.binEntries()).toMatchObject([{ pointCount: 1, from: deletedAt + 60_000, to: wrongClock }])
     store.close()
   })
 
