@@ -1,6 +1,6 @@
 import { createReadStream } from 'node:fs'
 import type { ReadStream } from 'node:fs'
-import { rm, stat, statfs } from 'node:fs/promises'
+import { realpath, rm, stat, statfs } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import type { Readable } from 'node:stream'
 import * as sqlite from 'node:sqlite'
@@ -36,7 +36,7 @@ export interface BackupExportOffer {
 
 export interface BackupExport {
   offer: BackupExportOffer
-  /** Stops a running export and waits until its copy is gone; later copies made before it returns are refused. */
+  /** Ends a running export, on a stop or a reset, and waits until its copy is gone; a copy admitted before it is refused. */
   end: () => Promise<void>
 }
 
@@ -132,6 +132,7 @@ export function backupExportOffer(
       }
       try {
         await assertRoomFor(dirname(file), await estimate(file), freeSpace)
+        if (generation !== started) throw new Error('tracks stopped recording')
         // Read only, so an export can never create or change the database.
         const source = new sqlite.DatabaseSync(file, { readOnly: true })
         try {
@@ -140,7 +141,7 @@ export function backupExportOffer(
           source.close()
         }
         signal.throwIfAborted()
-        if (generation !== started) throw new Error('the track database is being deleted')
+        if (generation !== started) throw new Error('tracks stopped recording')
       } catch (err) {
         await done()
         throw err
@@ -155,7 +156,7 @@ export function backupExportOffer(
     offer,
     end: async () => {
       generation++
-      stream?.destroy(new Error('the track database is being deleted'))
+      stream?.destroy(new Error('tracks stopped recording'))
       await running
     },
   }
@@ -163,5 +164,9 @@ export function backupExportOffer(
 
 // An upper bound on the copy, which both sides check against their free disk space.
 async function estimate(file: string): Promise<number> {
-  return (await sizeOf(file)) + (await sizeOf(`${file}-wal`))
+  // SQLite keeps the -wal beside the file a link points to, and on Windows beside the link.
+  const target = await realpath(file).catch(() => file)
+  let bytes = await sizeOf(file)
+  for (const base of new Set([file, target])) bytes += await sizeOf(`${base}-wal`)
+  return bytes
 }

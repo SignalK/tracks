@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -161,16 +161,58 @@ describe('backupExportOffer', () => {
     await saveTo(stream, join(dir, 'restored.db'))
   })
 
+  it.skipIf(process.platform === 'win32')('counts the write-ahead log beside the file a link points to', async () => {
+    const elsewhere = mkdtempSync(join(tmpdir(), 'tracks-target-'))
+    try {
+      const target = join(elsewhere, 'tracks.db')
+      const live = new DatabaseSync(target)
+      live.exec('PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0; CREATE TABLE t (x)')
+      live.prepare('INSERT INTO t VALUES (randomblob(100000))').run()
+      const file = join(dir, 'tracks.db')
+      symlinkSync(target, file)
+
+      const listing = (await offerFor(() => file).getJson(['files'], options())) as { files: { bytes: number }[] }
+      const liveBytes = statSync(target).size + statSync(`${target}-wal`).size
+      live.close()
+
+      expect(listing.files[0]?.bytes).toBeGreaterThanOrEqual(liveBytes)
+    } finally {
+      rmSync(elsewhere, { recursive: true, force: true })
+    }
+  })
+
+  it('refuses an export admitted before a stop', async () => {
+    const file = join(dir, 'tracks.db')
+    new DatabaseSync(file).close()
+    let release = (): void => undefined
+    const created = exportFor(() => file, {
+      statfs: () =>
+        new Promise((resolve) => {
+          release = () => resolve({ bavail: 1e9, blocks: 1e9, bsize: 4096 })
+        }),
+    })
+
+    const copying = created.offer.getStream(['files', 'tracks.db'], options())
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    const ending = created.end()
+    release()
+
+    await expect(copying).rejects.toThrow('tracks stopped recording')
+    await ending
+    expect(existsSync(join(dir, 'backup-export.db'))).toBe(false)
+  })
+
   it('ends an export that is being read and removes its copy', async () => {
     const file = join(dir, 'tracks.db')
     new DatabaseSync(file).close()
     const created = exportFor(() => file)
     const stream = await created.offer.getStream(['files', 'tracks.db'], options())
     expect(existsSync(join(dir, 'backup-export.db'))).toBe(true)
+    const reading = expect(finished(stream)).rejects.toThrow('tracks stopped recording')
 
     await created.end()
 
-    expect(stream.destroyed).toBe(true)
+    await reading
     expect(existsSync(join(dir, 'backup-export.db'))).toBe(false)
   })
 
@@ -182,7 +224,7 @@ describe('backupExportOffer', () => {
     const copying = created.offer.getStream(['files', 'tracks.db'], options())
     const ending = created.end()
 
-    await expect(copying).rejects.toThrow('being deleted')
+    await expect(copying).rejects.toThrow('tracks stopped recording')
     await ending
     expect(existsSync(join(dir, 'backup-export.db'))).toBe(false)
     await saveTo(await created.offer.getStream(['files', 'tracks.db'], options()), join(dir, 'later.db'))

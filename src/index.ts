@@ -1057,6 +1057,8 @@ export default function ThePlugin(app: App): Plugin {
       onStop = []
       if (historyImport) historyImport.stop = true
       gpxUpload = undefined
+      // An export admitted before the stop must not go on reading a file the next start may no longer use.
+      void backupExport?.end()
       // Forget which sources were seen: the point of a restart is often to
       // apply a source priority change, and carrying the old observations over
       // would keep warning about a setup that has just been fixed.
