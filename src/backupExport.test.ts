@@ -57,12 +57,21 @@ describe('backupExportOffer', () => {
     const offer = offerFor(() => file)
     const listing = (await offer.getJson(['files'], options())) as { files: { name: string; bytes: number }[] }
     expect(listing.files.map(({ name }) => name)).toEqual(['tracks.db'])
-    expect(listing.files[0]?.bytes).toBeGreaterThanOrEqual(statSync(file).size)
+    expect(listing.files[0]?.bytes).toBeGreaterThanOrEqual(statSync(file).size + statSync(`${file}-wal`).size)
     const restored = join(dir, 'restored.db')
     await saveTo(await offer.getStream(['files', 'tracks.db'], options()), restored)
     live.close()
 
     expect(rowCount(restored)).toBe(3)
+    expect(listing.files[0]?.bytes).toBeGreaterThanOrEqual(statSync(restored).size)
+  })
+
+  it('never creates a database that is not there', async () => {
+    const file = join(dir, 'tracks.db')
+    const offer = offerFor(() => file)
+
+    await expect(offer.getStream(['files', 'tracks.db'], options())).rejects.toThrow()
+    expect(existsSync(file)).toBe(false)
   })
 
   it('makes a consistent copy while recording goes on', async () => {
@@ -166,6 +175,18 @@ describe('the plugin', () => {
     }
     return { app, emit, emitted }
   }
+
+  it('refuses an export until the store has set up the database', async () => {
+    const { app, emitted } = createApp()
+    const plugin = ThePlugin(app)
+    const starting = plugin.start({ resolution: 0 })
+    const offer = emitted[0]?.value as BackupExportOffer
+
+    await expect(offer.getJson(['files'], options())).rejects.toThrow('not being recorded')
+    await starting
+    await expect(offer.getJson(['files'], options())).resolves.toMatchObject({ files: [{ name: 'tracks.db' }] })
+    await plugin.stop()
+  })
 
   it('offers tracks.db once per process, and only while it records', async () => {
     const { app, emit, emitted } = createApp()

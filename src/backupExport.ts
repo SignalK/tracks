@@ -85,7 +85,8 @@ export function backupExportOffer(pluginId: string, database: () => string | und
       copying = true
       const copy = join(dirname(file), COPY_NAME)
       try {
-        const source = new sqlite.DatabaseSync(file)
+        // Read only, so an export can never create or change the database.
+        const source = new sqlite.DatabaseSync(file, { readOnly: true })
         try {
           await backup(source, copy, { rate: ALL_PAGES })
         } finally {
@@ -93,8 +94,8 @@ export function backupExportOffer(pluginId: string, database: () => string | und
         }
         signal.throwIfAborted()
       } catch (err) {
-        copying = false
         await removeQuietly(copy)
+        copying = false
         throw err
       }
       const stream = createReadStream(copy, { signal })

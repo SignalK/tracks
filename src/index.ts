@@ -572,6 +572,8 @@ export default function ThePlugin(app: App): Plugin {
   let resetting = false
   /** PropertyValues are kept for good and capped server-wide, while every config save restarts the plugin. */
   let backupExportOffered = false
+  /** The store whose worker has set up the database, which a backup export may copy. */
+  let readyStore: TrackStore | undefined
   /**
    * Counts start() and stop() calls. A delete of the whole database stops the
    * plugin itself, and the server can stop or restart it meanwhile, on a
@@ -845,6 +847,13 @@ export default function ThePlugin(app: App): Plugin {
           },
         )
         tracks = starting
+        // Until then the worker may still be setting the file up.
+        void starting.ready.then(
+          () => {
+            if (tracks === starting) readyStore = starting
+          },
+          () => {},
+        )
       } catch (err) {
         app.error(`Could not open the track database in ${dataDir}: ${errorDetail(err)}`)
         return
@@ -852,7 +861,9 @@ export default function ThePlugin(app: App): Plugin {
       if (!backupExportOffered && app.emitPropertyValue) {
         const offer = backupExportOffer(PLUGIN_ID, () => {
           const dir = app.getDataDirPath?.()
-          return tracks && !resetting && storageError === undefined && dir ? join(dir, BACKUP_FILE) : undefined
+          return tracks !== undefined && tracks === readyStore && !resetting && storageError === undefined && dir
+            ? join(dir, BACKUP_FILE)
+            : undefined
         })
         if (offer) {
           app.emitPropertyValue(BACKUP_EXPORT_PROPERTY, offer)
