@@ -1,5 +1,6 @@
 import { createReadStream } from 'node:fs'
-import { rm, stat } from 'node:fs/promises'
+import type { ReadStream } from 'node:fs'
+import { rm, stat, statfs } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import type { Readable } from 'node:stream'
 import * as sqlite from 'node:sqlite'
@@ -10,7 +11,11 @@ export const BACKUP_EXPORT_PROPERTY = 'signalk-backup:exporters'
 export const BACKUP_FILE = 'tracks.db'
 
 /** Beside the database, so the copy never fills a RAM-backed /tmp; replaced by the next export after a crash. */
-const COPY_NAME = 'backup-export.db'
+export const COPY_NAME = 'backup-export.db'
+
+/** Free space a copy must leave beside the database, so recording goes on: the larger of the two. */
+const HEADROOM_BYTES = 512 * 1024 * 1024
+const HEADROOM_SHARE = 0.05
 
 /**
  * Pages per backup step: the largest Node accepts, so one step copies the whole
@@ -29,6 +34,16 @@ export interface BackupExportOffer {
   getStream: (path: readonly string[], options: ExportRequestOptions) => Promise<Readable>
 }
 
+export interface BackupExport {
+  offer: BackupExportOffer
+  /** Stops a running export and waits until its copy is gone; later copies made before it returns are refused. */
+  end: () => Promise<void>
+}
+
+export interface BackupExportDeps {
+  statfs?: (dir: string) => Promise<{ bavail: number; blocks: number; bsize: number }>
+}
+
 // Absent before Node 22.16.
 const backup = (sqlite as Partial<typeof sqlite>).backup
 
@@ -41,6 +56,21 @@ async function sizeOf(file: string): Promise<number> {
     ({ size }) => size,
     () => 0,
   )
+}
+
+async function assertRoomFor(
+  dir: string,
+  bytes: number,
+  freeSpace: NonNullable<BackupExportDeps['statfs']>,
+): Promise<void> {
+  const { bavail, blocks, bsize } = await freeSpace(dir)
+  const headroom = Math.max(HEADROOM_BYTES, blocks * bsize * HEADROOM_SHARE)
+  const short = bytes + headroom - bavail * bsize
+  if (short > 0) {
+    throw new Error(
+      `not enough free disk space beside tracks.db for the export copy: ${Math.ceil(short / 1_048_576)} MB more are needed`,
+    )
+  }
 }
 
 async function removeQuietly(file: string): Promise<void> {
@@ -57,9 +87,16 @@ async function removeQuietly(file: string): Promise<void> {
  * so a stopped plugin fails the export rather than offering nothing, which
  * would let signalk-backup drop the copy it already has.
  */
-export function backupExportOffer(pluginId: string, database: () => string | undefined): BackupExportOffer | undefined {
+export function backupExportOffer(
+  pluginId: string,
+  database: () => string | undefined,
+  { statfs: freeSpace = statfs }: BackupExportDeps = {},
+): BackupExport | undefined {
   if (!backup) return undefined
   let copying = false
+  let generation = 0
+  let stream: ReadStream | undefined
+  let running: Promise<void> = Promise.resolve()
 
   const recording = (): string => {
     const file = database()
@@ -67,15 +104,13 @@ export function backupExportOffer(pluginId: string, database: () => string | und
     return file
   }
 
-  return {
+  const offer: BackupExportOffer = {
     apiVersion: 1,
     pluginId,
     getJson: async (path) => {
       if (path.length !== 1 || path[0] !== 'files') throw unknownPath(path)
       const file = recording()
-      // An upper bound on the copy, which signalk-backup checks against its free disk space.
-      const bytes = (await sizeOf(file)) + (await sizeOf(`${file}-wal`))
-      return { files: [{ name: BACKUP_FILE, bytes }] }
+      return { files: [{ name: BACKUP_FILE, bytes: await estimate(file) }] }
     },
     getStream: async (path, { signal }) => {
       if (path.length !== 2 || path[0] !== 'files' || path[1] !== BACKUP_FILE) throw unknownPath(path)
@@ -83,8 +118,20 @@ export function backupExportOffer(pluginId: string, database: () => string | und
       if (copying) throw new Error('a backup export of tracks.db is already running')
       signal.throwIfAborted()
       copying = true
+      const started = generation
       const copy = join(dirname(file), COPY_NAME)
+      let release = (): void => undefined
+      running = new Promise((resolve) => {
+        release = resolve
+      })
+      const done = async (): Promise<void> => {
+        await removeQuietly(copy)
+        stream = undefined
+        copying = false
+        release()
+      }
       try {
+        await assertRoomFor(dirname(file), await estimate(file), freeSpace)
         // Read only, so an export can never create or change the database.
         const source = new sqlite.DatabaseSync(file, { readOnly: true })
         try {
@@ -93,18 +140,28 @@ export function backupExportOffer(pluginId: string, database: () => string | und
           source.close()
         }
         signal.throwIfAborted()
+        if (generation !== started) throw new Error('the track database is being deleted')
       } catch (err) {
-        await removeQuietly(copy)
-        copying = false
+        await done()
         throw err
       }
-      const stream = createReadStream(copy, { signal })
-      stream.once('close', () => {
-        void removeQuietly(copy).then(() => {
-          copying = false
-        })
-      })
+      stream = createReadStream(copy, { signal })
+      stream.once('close', () => void done())
       return stream
     },
   }
+
+  return {
+    offer,
+    end: async () => {
+      generation++
+      stream?.destroy(new Error('the track database is being deleted'))
+      await running
+    },
+  }
+}
+
+// An upper bound on the copy, which both sides check against their free disk space.
+async function estimate(file: string): Promise<number> {
+  return (await sizeOf(file)) + (await sizeOf(`${file}-wal`))
 }

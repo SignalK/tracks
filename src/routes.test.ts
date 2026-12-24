@@ -1312,6 +1312,26 @@ describe('DELETE /plugins/tracks/database', () => {
     },
   )
 
+  it('deletes a backup export copy left beside the database', async () => {
+    const h = withTracks([SELF_CONTEXT, [60.1, 24.9]])
+    writeFileSync(join(h.dataDir, 'backup-export.db'), 'old history')
+
+    await request(h.app).delete(DELETE_URL).expect(200)
+
+    expect(existsSync(join(h.dataDir, 'backup-export.db'))).toBe(false)
+  })
+
+  it('deletes nothing when a backup export copy will not go', async () => {
+    const h = withTracks([SELF_CONTEXT, [60.1, 24.9]])
+    // A directory, which rmSync refuses without `recursive`.
+    mkdirSync(join(h.dataDir, 'backup-export.db'))
+
+    const res = await request(h.app).delete(DELETE_URL).expect(500)
+
+    expect(res.body.message).toBe('Could not delete the track database')
+    await request(h.app).get(`${API}/self/track`).expect(200)
+  })
+
   it.skipIf(process.platform === 'win32')('keeps the database when a file beside the link will not go', async () => {
     const h = withTracks([SELF_CONTEXT, [60.1, 24.9]])
     await linkedElsewhere(h, async (target) => {

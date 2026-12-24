@@ -113,7 +113,11 @@ The plugin's configuration page explains each setting.
 - **Backups with signalk-backup.** A plain copy of `tracks.db` can miss the positions still in
   its write-ahead log (`tracks.db-wal`). The plugin offers signalk-backup a complete copy of the
   file instead, made while recording goes on: turn on the export of other plugins' data in
-  signalk-backup's database export settings. It needs Node 22.16 or newer.
+  signalk-backup's database export settings. It needs Node 22.16 or newer. The copy is made
+  beside `tracks.db` before signalk-backup reads it, so that disk needs room for it as well as
+  the backup's own: an export that would leave less than 512 MB, or 5 % of the disk, free there
+  is refused and signalk-backup keeps its last copy. Deleting the whole track database also
+  ends a running export and deletes its copy.
 - **The file does not shrink by itself.** The space of dropped or deleted positions is reused for
   new ones.
 - **Pausing and the finer recording at anchor need `navigation.state`**, from

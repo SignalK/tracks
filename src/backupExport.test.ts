@@ -6,7 +6,7 @@ import type { Readable } from 'node:stream'
 import { finished } from 'node:stream/promises'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { BACKUP_EXPORT_PROPERTY, backupExportOffer } from './backupExport.js'
-import type { BackupExportOffer } from './backupExport.js'
+import type { BackupExport, BackupExportDeps, BackupExportOffer } from './backupExport.js'
 import ThePlugin from './index.js'
 import type { ContextPosition } from './index.js'
 import type { Debug } from './types.js'
@@ -25,11 +25,19 @@ afterEach(() => {
   rmSync(dir, { recursive: true, force: true })
 })
 
-function offerFor(database: () => string | undefined): BackupExportOffer {
-  const offer = backupExportOffer('tracks', database)
-  if (!offer) throw new Error('this Node has no SQLite backup API')
-  return offer
+function exportFor(database: () => string | undefined, deps?: BackupExportDeps): BackupExport {
+  const created = backupExportOffer('tracks', database, deps)
+  if (!created) throw new Error('this Node has no SQLite backup API')
+  return created
 }
+
+const offerFor = (database: () => string | undefined, deps?: BackupExportDeps): BackupExportOffer =>
+  exportFor(database, deps).offer
+
+const disk =
+  (freeMb: number, totalMb = 4096) =>
+  () =>
+    Promise.resolve({ bavail: freeMb * 256, blocks: totalMb * 256, bsize: 4096 })
 
 async function saveTo(stream: Readable, file: string): Promise<void> {
   const chunks: Buffer[] = []
@@ -128,6 +136,56 @@ describe('backupExportOffer', () => {
     await expect(offer.getJson(['databases'], options())).rejects.toThrow('unknown export path')
     await expect(offer.getStream(['files', '..', 'settings.json'], options())).rejects.toThrow('unknown export path')
     await expect(offer.getStream(['files', 'other.db'], options())).rejects.toThrow('unknown export path')
+  })
+
+  it('refuses to copy when the copy would leave too little space for recording', async () => {
+    const file = join(dir, 'tracks.db')
+    new DatabaseSync(file).close()
+    const offer = offerFor(() => file, { statfs: disk(500) })
+
+    await expect(offer.getStream(['files', 'tracks.db'], options())).rejects.toThrow('not enough free disk space')
+    expect(existsSync(join(dir, 'backup-export.db'))).toBe(false)
+  })
+
+  it('leaves 5 % of a large disk free', async () => {
+    const file = join(dir, 'tracks.db')
+    new DatabaseSync(file).close()
+
+    await expect(
+      offerFor(() => file, { statfs: disk(900, 20_000) }).getStream(['files', 'tracks.db'], options()),
+    ).rejects.toThrow('MB more are needed')
+    const stream = await offerFor(() => file, { statfs: disk(1100, 20_000) }).getStream(
+      ['files', 'tracks.db'],
+      options(),
+    )
+    await saveTo(stream, join(dir, 'restored.db'))
+  })
+
+  it('ends an export that is being read and removes its copy', async () => {
+    const file = join(dir, 'tracks.db')
+    new DatabaseSync(file).close()
+    const created = exportFor(() => file)
+    const stream = await created.offer.getStream(['files', 'tracks.db'], options())
+    expect(existsSync(join(dir, 'backup-export.db'))).toBe(true)
+
+    await created.end()
+
+    expect(stream.destroyed).toBe(true)
+    expect(existsSync(join(dir, 'backup-export.db'))).toBe(false)
+  })
+
+  it('refuses a copy that finishes after the export was ended', async () => {
+    const file = join(dir, 'tracks.db')
+    new DatabaseSync(file).close()
+    const created = exportFor(() => file)
+
+    const copying = created.offer.getStream(['files', 'tracks.db'], options())
+    const ending = created.end()
+
+    await expect(copying).rejects.toThrow('being deleted')
+    await ending
+    expect(existsSync(join(dir, 'backup-export.db'))).toBe(false)
+    await saveTo(await created.offer.getStream(['files', 'tracks.db'], options()), join(dir, 'later.db'))
   })
 
   it('stops before copying when the backup is cancelled', async () => {
