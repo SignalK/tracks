@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -55,7 +55,9 @@ describe('backupExportOffer', () => {
     live.prepare('INSERT INTO t VALUES (1), (2), (3)').run()
 
     const offer = offerFor(() => file)
-    await expect(offer.getJson(['files'], options())).resolves.toEqual({ files: [{ name: 'tracks.db' }] })
+    const listing = (await offer.getJson(['files'], options())) as { files: { name: string; bytes: number }[] }
+    expect(listing.files.map(({ name }) => name)).toEqual(['tracks.db'])
+    expect(listing.files[0]?.bytes).toBeGreaterThanOrEqual(statSync(file).size)
     const restored = join(dir, 'restored.db')
     await saveTo(await offer.getStream(['files', 'tracks.db'], options()), restored)
     live.close()

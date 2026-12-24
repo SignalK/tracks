@@ -1,5 +1,5 @@
 import { createReadStream } from 'node:fs'
-import { rm } from 'node:fs/promises'
+import { rm, stat } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import type { Readable } from 'node:stream'
 import * as sqlite from 'node:sqlite'
@@ -33,6 +33,13 @@ function unknownPath(path: readonly string[]): Error {
   return new Error(`unknown export path: ${path.join('/')}`)
 }
 
+async function sizeOf(file: string): Promise<number> {
+  return stat(file).then(
+    ({ size }) => size,
+    () => 0,
+  )
+}
+
 async function removeQuietly(file: string): Promise<void> {
   await rm(file, { force: true }).catch(() => undefined)
 }
@@ -60,14 +67,12 @@ export function backupExportOffer(pluginId: string, database: () => string | und
   return {
     apiVersion: 1,
     pluginId,
-    getJson: (path) => {
-      try {
-        if (path.length !== 1 || path[0] !== 'files') throw unknownPath(path)
-        recording()
-        return Promise.resolve({ files: [{ name: BACKUP_FILE }] })
-      } catch (err) {
-        return Promise.reject(err as Error)
-      }
+    getJson: async (path) => {
+      if (path.length !== 1 || path[0] !== 'files') throw unknownPath(path)
+      const file = recording()
+      // An upper bound on the copy, which signalk-backup checks against its free disk space.
+      const bytes = (await sizeOf(file)) + (await sizeOf(`${file}-wal`))
+      return { files: [{ name: BACKUP_FILE, bytes }] }
     },
     getStream: async (path, { signal }) => {
       if (path.length !== 2 || path[0] !== 'files' || path[1] !== BACKUP_FILE) throw unknownPath(path)
