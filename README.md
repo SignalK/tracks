@@ -110,6 +110,10 @@ The plugin's configuration page explains each setting.
     tries again at its next start.
 - **Simplified positions are gone for good.** To keep every position, keep a copy elsewhere: a
   GPX export, a backup of `tracks.db`, or a history provider.
+- **Backups with signalk-backup.** A plain copy of `tracks.db` can miss the positions still in
+  its write-ahead log (`tracks.db-wal`). The plugin offers signalk-backup a complete copy of the
+  file instead, made while recording goes on: turn on the export of other plugins' data in
+  signalk-backup's database export settings. It needs Node 22.16 or newer.
 - **The file does not shrink by itself.** The space of dropped or deleted positions is reused for
   new ones.
 - **Pausing and the finer recording at anchor need `navigation.state`**, from

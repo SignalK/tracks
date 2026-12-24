@@ -1,0 +1,164 @@
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
+import type { Readable } from 'node:stream'
+import { finished } from 'node:stream/promises'
+import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { BACKUP_EXPORT_PROPERTY, backupExportOffer } from './backupExport.js'
+import type { BackupExportOffer } from './backupExport.js'
+import ThePlugin from './index.js'
+import type { ContextPosition } from './index.js'
+import type { Debug } from './types.js'
+import { SELF_CONTEXT } from './harness.test-utils.js'
+
+const debug: Debug = Object.assign(() => undefined, { enabled: false })
+const options = () => ({ signal: new AbortController().signal })
+
+let dir: string
+
+beforeEach(() => {
+  dir = mkdtempSync(join(tmpdir(), 'tracks-backup-'))
+})
+
+afterEach(() => {
+  rmSync(dir, { recursive: true, force: true })
+})
+
+function offerFor(database: () => string | undefined): BackupExportOffer {
+  const offer = backupExportOffer('tracks', database)
+  if (!offer) throw new Error('this Node has no SQLite backup API')
+  return offer
+}
+
+async function saveTo(stream: Readable, file: string): Promise<void> {
+  const chunks: Buffer[] = []
+  stream.on('data', (chunk: Buffer) => chunks.push(chunk))
+  await finished(stream)
+  writeFileSync(file, Buffer.concat(chunks))
+}
+
+function rowCount(file: string): number {
+  const db = new DatabaseSync(file)
+  try {
+    return Number((db.prepare('SELECT count(*) AS n FROM t').get() as { n: number }).n)
+  } finally {
+    db.close()
+  }
+}
+
+describe('backupExportOffer', () => {
+  it('copies what is still in the write-ahead log', async () => {
+    const file = join(dir, 'tracks.db')
+    const live = new DatabaseSync(file)
+    live.exec('PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0; CREATE TABLE t (x)')
+    live.prepare('INSERT INTO t VALUES (1), (2), (3)').run()
+
+    const offer = offerFor(() => file)
+    await expect(offer.getJson(['files'], options())).resolves.toEqual({ files: [{ name: 'tracks.db' }] })
+    const restored = join(dir, 'restored.db')
+    await saveTo(await offer.getStream(['files', 'tracks.db'], options()), restored)
+    live.close()
+
+    expect(rowCount(restored)).toBe(3)
+  })
+
+  it('removes its copy once read, and can copy again', async () => {
+    const file = join(dir, 'tracks.db')
+    const live = new DatabaseSync(file)
+    live.exec('CREATE TABLE t (x)')
+    const offer = offerFor(() => file)
+
+    await saveTo(await offer.getStream(['files', 'tracks.db'], options()), join(dir, 'first.db'))
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(existsSync(join(dir, 'backup-export.db'))).toBe(false)
+    await saveTo(await offer.getStream(['files', 'tracks.db'], options()), join(dir, 'second.db'))
+    live.close()
+
+    expect(rowCount(join(dir, 'second.db'))).toBe(0)
+  })
+
+  it('fails while tracks are not recorded, so the last export is kept', async () => {
+    const offer = offerFor(() => undefined)
+
+    await expect(offer.getJson(['files'], options())).rejects.toThrow('not being recorded')
+    await expect(offer.getStream(['files', 'tracks.db'], options())).rejects.toThrow('not being recorded')
+  })
+
+  it('refuses any other path', async () => {
+    const offer = offerFor(() => join(dir, 'tracks.db'))
+
+    await expect(offer.getJson(['databases'], options())).rejects.toThrow('unknown export path')
+    await expect(offer.getStream(['files', '..', 'settings.json'], options())).rejects.toThrow('unknown export path')
+    await expect(offer.getStream(['files', 'other.db'], options())).rejects.toThrow('unknown export path')
+  })
+
+  it('stops before copying when the backup is cancelled', async () => {
+    const file = join(dir, 'tracks.db')
+    new DatabaseSync(file).close()
+    const offer = offerFor(() => file)
+    const controller = new AbortController()
+    controller.abort(new Error('backup stopped'))
+
+    await expect(offer.getStream(['files', 'tracks.db'], { signal: controller.signal })).rejects.toThrow(
+      'backup stopped',
+    )
+    expect(existsSync(join(dir, 'backup-export.db'))).toBe(false)
+  })
+})
+
+describe('the plugin', () => {
+  const createApp = () => {
+    const listeners: ((update: ContextPosition) => void)[] = []
+    const emitted: { name: string; value: unknown }[] = []
+    const app = {
+      debug,
+      error: () => undefined,
+      selfContext: SELF_CONTEXT,
+      getSelfPath: (): unknown => undefined,
+      getDataDirPath: () => dir,
+      emitPropertyValue: (name: string, value: unknown) => emitted.push({ name, value }),
+      streambundle: {
+        getBus: () => ({
+          onValue: (cb: (update: ContextPosition) => void) => {
+            listeners.push(cb)
+            return () => undefined
+          },
+        }),
+      },
+    }
+    const emit = (latitude: number, longitude: number, timestamp: number) => {
+      for (const cb of listeners) {
+        cb({
+          context: SELF_CONTEXT as ContextPosition['context'],
+          value: { latitude, longitude },
+          timestamp: new Date(timestamp).toISOString(),
+        })
+      }
+    }
+    return { app, emit, emitted }
+  }
+
+  it('offers tracks.db once per process, and only while it records', async () => {
+    const { app, emit, emitted } = createApp()
+    const plugin = ThePlugin(app)
+    await plugin.start({ resolution: 0 })
+    await plugin.stop()
+    await plugin.start({ resolution: 0 })
+    emit(60.1, 24.9, 1000)
+    await plugin.getTracks()?.get(SELF_CONTEXT as ContextPosition['context'])
+
+    expect(emitted.map(({ name }) => name)).toEqual([BACKUP_EXPORT_PROPERTY])
+    const offer = emitted[0]?.value as BackupExportOffer
+    expect(offer).toMatchObject({ apiVersion: 1, pluginId: 'tracks' })
+    const restored = join(dir, 'restored.db')
+    await saveTo(await offer.getStream(['files', 'tracks.db'], options()), restored)
+    const copy = new DatabaseSync(restored)
+    const { n } = copy.prepare('SELECT count(*) AS n FROM positions').get() as { n: number }
+    copy.close()
+    expect(Number(n)).toBeGreaterThan(0)
+
+    await plugin.stop()
+    await expect(offer.getJson(['files'], options())).rejects.toThrow('not being recorded')
+  })
+})

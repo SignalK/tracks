@@ -23,6 +23,7 @@ import type { TrackProvider } from './trackProvider.js'
 import { recordedId } from './recycleBin.js'
 import type { TrackApi } from './trackApi.js'
 import { AsyncTrackStore } from './asyncTrackStore.js'
+import { BACKUP_EXPORT_PROPERTY, BACKUP_FILE, backupExportOffer } from './backupExport.js'
 import type { TrackStore } from './store.js'
 import { DEFAULT_MAX_SPEED_KNOTS, GlitchFilter } from './glitchFilter.js'
 import { importStatus, runHistoryImport } from './historyImport.js'
@@ -175,6 +176,8 @@ interface App {
    * `stop()` here must not do it a second time.
    */
   registerTrackApiProvider?: (provider: TrackApi) => void
+  /** Absent on older servers, where signalk-backup is offered no export. */
+  emitPropertyValue?: (name: string, value: unknown) => void
   config?: {
     settings?: {
       historyApi?: { defaultProvider?: string }
@@ -567,6 +570,8 @@ export default function ThePlugin(app: App): Plugin {
   /** The configuration the plugin runs with, while it runs. */
   let startedWith: TracksPluginConfig | undefined
   let resetting = false
+  /** PropertyValues are kept for good and capped server-wide, while every config save restarts the plugin. */
+  let backupExportOffered = false
   /**
    * Counts start() and stop() calls. A delete of the whole database stops the
    * plugin itself, and the server can stop or restart it meanwhile, on a
@@ -843,6 +848,16 @@ export default function ThePlugin(app: App): Plugin {
       } catch (err) {
         app.error(`Could not open the track database in ${dataDir}: ${errorDetail(err)}`)
         return
+      }
+      if (!backupExportOffered && app.emitPropertyValue) {
+        const offer = backupExportOffer(PLUGIN_ID, () => {
+          const dir = app.getDataDirPath?.()
+          return tracks && !resetting && storageError === undefined && dir ? join(dir, BACKUP_FILE) : undefined
+        })
+        if (offer) {
+          app.emitPropertyValue(BACKUP_EXPORT_PROPERTY, offer)
+          backupExportOffered = true
+        }
       }
       onStop.push(
         app.streambundle.getBus('navigation.position').onValue((update: ContextPosition): void => {
