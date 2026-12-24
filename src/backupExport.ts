@@ -12,8 +12,11 @@ export const BACKUP_FILE = 'tracks.db'
 /** Beside the database, so the copy never fills a RAM-backed /tmp; replaced by the next export after a crash. */
 const COPY_NAME = 'backup-export.db'
 
-/** One backup step over every page, so writes made meanwhile on the store's connection cannot restart it. */
-const ALL_PAGES = -1
+/**
+ * Pages per backup step: the largest Node accepts, so one step copies the whole
+ * file and writes made meanwhile on the store's connection cannot restart it.
+ */
+const ALL_PAGES = 2_147_483_647
 
 export interface ExportRequestOptions {
   signal: AbortSignal

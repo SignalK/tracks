@@ -65,6 +65,32 @@ describe('backupExportOffer', () => {
     expect(rowCount(restored)).toBe(3)
   })
 
+  it('makes a consistent copy while recording goes on', async () => {
+    const file = join(dir, 'tracks.db')
+    const live = new DatabaseSync(file)
+    live.exec('PRAGMA journal_mode = WAL; CREATE TABLE t (x)')
+    const insert = live.prepare('INSERT INTO t VALUES (randomblob(1000))')
+    live.exec('BEGIN')
+    for (let i = 0; i < 20_000; i++) insert.run()
+    live.exec('COMMIT')
+    const recording = setInterval(() => insert.run(), 1)
+
+    const offer = offerFor(() => file)
+    const restored = join(dir, 'restored.db')
+    try {
+      await saveTo(await offer.getStream(['files', 'tracks.db'], options()), restored)
+    } finally {
+      clearInterval(recording)
+      live.close()
+    }
+
+    const copy = new DatabaseSync(restored)
+    const { integrity_check: check } = copy.prepare('PRAGMA integrity_check').get() as { integrity_check: string }
+    copy.close()
+    expect(check).toBe('ok')
+    expect(rowCount(restored)).toBeGreaterThanOrEqual(20_000)
+  })
+
   it('removes its copy once read, and can copy again', async () => {
     const file = join(dir, 'tracks.db')
     const live = new DatabaseSync(file)
