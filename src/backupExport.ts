@@ -49,6 +49,8 @@ export interface BackupExport {
   offer: BackupExportOffer
   /** Ends a running export, on a stop or a reset, and waits until its copy is gone; a copy admitted before it is refused. */
   end: () => Promise<void>
+  /** Whether an export is being prepared, which a stop would have to wait out: SQLite's copy of the whole database included. */
+  preparing: () => boolean
 }
 
 export interface BackupExportDeps {
@@ -183,6 +185,7 @@ export function backupExportOffer(
 ): BackupExport | undefined {
   if (!backup) return undefined
   let copying = false
+  let preparing = false
   let generation = 0
   let stream: ReadStream | undefined
   let running: Promise<void> = Promise.resolve()
@@ -207,6 +210,7 @@ export function backupExportOffer(
       if (copying) throw new Error('a backup export of tracks.db is already running')
       signal.throwIfAborted()
       copying = true
+      preparing = true
       const started = generation
       const copy = copyPath(dirname(file))
       let release = (): void => undefined
@@ -219,6 +223,7 @@ export function backupExportOffer(
         if (created) await removeCopy(copy, warn)
         stream = undefined
         copying = false
+        preparing = false
         release()
       }
       try {
@@ -249,6 +254,7 @@ export function backupExportOffer(
       }
       stream = createReadStream(copy, { signal })
       stream.once('close', () => void done())
+      preparing = false
       return stream
     },
   }
@@ -260,6 +266,7 @@ export function backupExportOffer(
       stream?.destroy(new Error('tracks stopped recording'))
       await running
     },
+    preparing: () => preparing,
   }
 }
 

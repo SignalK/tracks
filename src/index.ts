@@ -1891,6 +1891,13 @@ export default function ThePlugin(app: App): Plugin {
             })
             return
           }
+          // Refused rather than waited out with recording stopped: the copy takes as long as the database is large.
+          if (backupExport?.preparing() === true) {
+            res.status(409).json({
+              message: 'A backup is copying the track database; try again when it is done. Nothing was deleted.',
+            })
+            return
+          }
           const stopping = plugin.stop()
           const stopped = lifecycle
           await stopping

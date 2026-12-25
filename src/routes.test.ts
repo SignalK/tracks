@@ -23,6 +23,8 @@ import express from 'express'
 import request from 'supertest'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { AsyncTrackStore } from './asyncTrackStore.js'
+import { BACKUP_EXPORT_PROPERTY } from './backupExport.js'
+import type { BackupExportOffer } from './backupExport.js'
 import { fromGpx } from './gpx.js'
 import { createHarness, OTHER_CONTEXT, SELF_CONTEXT } from './harness.test-utils.js'
 import type { TestHarness } from './harness.test-utils.js'
@@ -35,7 +37,11 @@ const SELF_ID = SELF_CONTEXT.replace('vessels.', '')
  * Run once, before the next asynchronous `realpath` the plugin asks for, so a
  * test can act while the delete follows the link to the database.
  */
-const following = vi.hoisted(() => ({ before: undefined as (() => Promise<unknown>) | undefined }))
+const following = vi.hoisted(() => ({
+  before: undefined as (() => Promise<unknown>) | undefined,
+  /** Run once, before the next disk space check, so a test can act while an export is being prepared. */
+  beforeStatfs: undefined as (() => Promise<unknown>) | undefined,
+}))
 vi.mock('node:fs/promises', async (importOriginal) => {
   const fs = await importOriginal<typeof import('node:fs/promises')>()
   return {
@@ -46,6 +52,12 @@ vi.mock('node:fs/promises', async (importOriginal) => {
       await before?.()
       return fs.realpath(...args)
     },
+    statfs: async (...args: Parameters<typeof fs.statfs>) => {
+      const before = following.beforeStatfs
+      following.beforeStatfs = undefined
+      await before?.()
+      return fs.statfs(...args)
+    },
   }
 })
 
@@ -55,6 +67,7 @@ const heldCloses: (() => void)[] = []
 
 afterEach(async () => {
   following.before = undefined
+  following.beforeStatfs = undefined
   for (const release of heldCloses.splice(0)) release()
   await harness?.stop()
   harness = undefined
@@ -1314,6 +1327,31 @@ describe('DELETE /plugins/tracks/database', () => {
   )
 
   const exportDir = (h: TestHarness) => join(h.dataDir, 'backup-export')
+
+  it('refuses a delete while a backup export is being prepared, and keeps recording', async () => {
+    const h = withTracks([SELF_CONTEXT, [60.1, 24.9]])
+    await request(h.app).get(`${API}/self/track`).expect(200)
+    const offer = h.propertyValues.find(({ name }) => name === BACKUP_EXPORT_PROPERTY)?.value as BackupExportOffer
+    let release = (): void => undefined
+    const held = new Promise<void>((resolve) => {
+      following.beforeStatfs = () =>
+        new Promise<void>((resume) => {
+          release = resume
+          resolve()
+        })
+    })
+    const exporting = offer.getStream(['files', 'tracks.db'], { signal: new AbortController().signal })
+    await held
+
+    const res = await request(h.app).delete(DELETE_URL)
+    release()
+    ;(await exporting).destroy()
+
+    expect(res.status).toBe(409)
+    expect(res.body.message).toMatch(/backup is copying/)
+    expect(existsSync(join(h.dataDir, 'tracks.db'))).toBe(true)
+    await request(h.app).get(`${API}/self/track`).expect(200)
+  })
 
   it('deletes a backup export copy a crash left, before the database', async () => {
     const h = withTracks([SELF_CONTEXT, [60.1, 24.9]])
