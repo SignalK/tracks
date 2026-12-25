@@ -185,15 +185,20 @@ describe('backupExportOffer', () => {
     const file = join(dir, 'tracks.db')
     new DatabaseSync(file).close()
     let release = (): void => undefined
+    let checking = (): void => undefined
+    const diskChecked = new Promise<void>((resolve) => {
+      checking = resolve
+    })
     const created = exportFor(() => file, {
       statfs: () =>
         new Promise((resolve) => {
           release = () => resolve({ bavail: 1e9, blocks: 1e9, bsize: 4096 })
+          checking()
         }),
     })
 
     const copying = created.offer.getStream(['files', 'tracks.db'], options())
-    await new Promise((resolve) => setTimeout(resolve, 10))
+    await diskChecked
     const ending = created.end()
     release()
 
