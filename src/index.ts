@@ -23,7 +23,14 @@ import type { TrackProvider } from './trackProvider.js'
 import { recordedId } from './recycleBin.js'
 import type { TrackApi } from './trackApi.js'
 import { AsyncTrackStore } from './asyncTrackStore.js'
-import { BACKUP_EXPORT_PROPERTY, BACKUP_FILE, COPY_NAME, backupExportOffer, isLeftoverCopy } from './backupExport.js'
+import {
+  BACKUP_EXPORT_PROPERTY,
+  BACKUP_FILE,
+  clearCopyDir,
+  backupExportOffer,
+  copyPath,
+  isLeftoverCopy,
+} from './backupExport.js'
 import type { BackupExport } from './backupExport.js'
 import type { TrackStore } from './store.js'
 import { DEFAULT_MAX_SPEED_KNOTS, GlitchFilter } from './glitchFilter.js'
@@ -1907,8 +1914,8 @@ export default function ThePlugin(app: App): Plugin {
             moved = now !== target
             if (!moved) {
               // First, and not quietly: a copy that would not go leaves the history it holds, so nothing is deleted.
-              // Only a leftover copy: the database at that name is deleted last, as the database.
-              const copy = join(dataDir, COPY_NAME)
+              // Only a leftover copy: the database there, reached by a link, is deleted below as the database.
+              const copy = copyPath(dataDir)
               if (isLeftoverCopy(copy, target)) rmSync(copy)
               // SQLite keeps the -wal and -shm beside the file a link points
               // to, and on Windows beside the link. They go first: refused
@@ -1920,6 +1927,8 @@ export default function ThePlugin(app: App): Plugin {
                 for (const suffix of ['.migrating', '-wal', '-shm']) rmSync(`${base}${suffix}`, { force: true })
               }
               rmSync(target, { force: true })
+              // Last, what else is in the export's own folder, such as a hard link to the database.
+              clearCopyDir(dataDir)
             }
           } finally {
             // Started again whatever the delete did, so a file that would not

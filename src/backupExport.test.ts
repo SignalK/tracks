@@ -41,6 +41,8 @@ function exportFor(database: () => string | undefined, deps?: BackupExportDeps):
   return created
 }
 
+const copyIn = (dataDir: string) => join(dataDir, 'backup-export', 'tracks.db')
+
 const offerFor = (database: () => string | undefined, deps?: BackupExportDeps): BackupExportOffer =>
   exportFor(database, deps).offer
 
@@ -126,7 +128,7 @@ describe('backupExportOffer', () => {
 
     await saveTo(await offer.getStream(['files', 'tracks.db'], options()), join(dir, 'first.db'))
     await new Promise((resolve) => setTimeout(resolve, 20))
-    expect(existsSync(join(dir, 'tracks.db.backup-export'))).toBe(false)
+    expect(existsSync(copyIn(dir))).toBe(false)
     await saveTo(await offer.getStream(['files', 'tracks.db'], options()), join(dir, 'second.db'))
     live.close()
 
@@ -154,7 +156,7 @@ describe('backupExportOffer', () => {
     const offer = offerFor(() => file, { statfs: disk(500) })
 
     await expect(offer.getStream(['files', 'tracks.db'], options())).rejects.toThrow('not enough free disk space')
-    expect(existsSync(join(dir, 'tracks.db.backup-export'))).toBe(false)
+    expect(existsSync(copyIn(dir))).toBe(false)
   })
 
   it('leaves 5 % of a large disk free', async () => {
@@ -214,7 +216,7 @@ describe('backupExportOffer', () => {
 
     await expect(copying).rejects.toThrow('tracks stopped recording')
     await ending
-    expect(existsSync(join(dir, 'tracks.db.backup-export'))).toBe(false)
+    expect(existsSync(copyIn(dir))).toBe(false)
   })
 
   it('does not copy when the backup is cancelled during the disk check', async () => {
@@ -232,17 +234,44 @@ describe('backupExportOffer', () => {
     await expect(offer.getStream(['files', 'tracks.db'], { signal: controller.signal })).rejects.toThrow(
       'backup stopped',
     )
-    expect(existsSync(join(dir, 'tracks.db.backup-export'))).toBe(false)
+    expect(existsSync(copyIn(dir))).toBe(false)
   })
 
-  it('replaces a copy a crash left, and leaves nothing when it then refuses', async () => {
+  it('touches nothing when there is too little room, and replaces a crash leftover once there is', async () => {
     const file = join(dir, 'tracks.db')
     new DatabaseSync(file).close()
-    writeFileSync(join(dir, 'tracks.db.backup-export'), 'left by a crash')
-    const offer = offerFor(() => file, { statfs: () => Promise.resolve({ bavail: 0, blocks: 1e6, bsize: 4096 }) })
+    mkdirSync(join(dir, 'backup-export'))
+    writeFileSync(copyIn(dir), 'left by a crash')
+    const full = offerFor(() => file, { statfs: () => Promise.resolve({ bavail: 0, blocks: 1e6, bsize: 4096 }) })
 
-    await expect(offer.getStream(['files', 'tracks.db'], options())).rejects.toThrow('not enough free disk space')
-    expect(existsSync(join(dir, 'tracks.db.backup-export'))).toBe(false)
+    await expect(full.getStream(['files', 'tracks.db'], options())).rejects.toThrow('not enough free disk space')
+    expect(readFileSync(copyIn(dir), 'utf8')).toBe('left by a crash')
+    await saveTo(await offerFor(() => file).getStream(['files', 'tracks.db'], options()), join(dir, 'restored.db'))
+    expect(readFileSync(join(dir, 'restored.db')).subarray(0, 15).toString()).toBe('SQLite format 3')
+  })
+
+  it.skipIf(process.platform === 'win32')('keeps the copy from other users while it is read', async () => {
+    const file = join(dir, 'tracks.db')
+    new DatabaseSync(file).close()
+    const stream = await offerFor(() => file).getStream(['files', 'tracks.db'], options())
+
+    expect(statSync(join(dir, 'backup-export')).mode & 0o777).toBe(0o700)
+    expect(statSync(copyIn(dir)).mode & 0o777).toBe(0o600)
+    await saveTo(stream, join(dir, 'restored.db'))
+  })
+
+  it.skipIf(process.platform === 'win32')('refuses when its folder is a link to another one', async () => {
+    const file = join(dir, 'tracks.db')
+    new DatabaseSync(file).close()
+    const other = mkdtempSync(join(tmpdir(), 'tracks-other-'))
+    try {
+      symlinkSync(other, join(dir, 'backup-export'))
+
+      await expect(offerFor(() => file).getStream(['files', 'tracks.db'], options())).rejects.toThrow('is not a folder')
+      expect(readdirSync(other)).toEqual([])
+    } finally {
+      rmSync(other, { recursive: true, force: true })
+    }
   })
 
   it('removes the file it created when SQLite cannot read the database', async () => {
@@ -250,7 +279,7 @@ describe('backupExportOffer', () => {
     writeFileSync(file, 'not a database')
 
     await expect(offerFor(() => file).getStream(['files', 'tracks.db'], options())).rejects.toThrow()
-    expect(readdirSync(dir)).toEqual(['tracks.db'])
+    expect(readdirSync(join(dir, 'backup-export'))).toEqual([])
   })
 
   it.skipIf(process.platform === 'win32')(
@@ -258,7 +287,8 @@ describe('backupExportOffer', () => {
     async () => {
       const real = join(dir, 'real')
       mkdirSync(real)
-      const live = join(real, 'tracks.db.backup-export')
+      mkdirSync(join(real, 'backup-export'))
+      const live = copyIn(real)
       const db = new DatabaseSync(live)
       db.exec('CREATE TABLE t (x); INSERT INTO t VALUES (1), (2)')
       db.close()
@@ -274,7 +304,8 @@ describe('backupExportOffer', () => {
   )
 
   it.skipIf(process.platform === 'win32')('never writes over a database the copy name leads to', async () => {
-    const live = join(dir, 'tracks.db.backup-export')
+    mkdirSync(join(dir, 'backup-export'))
+    const live = copyIn(dir)
     const db = new DatabaseSync(live)
     db.exec('CREATE TABLE t (x); INSERT INTO t VALUES (1), (2)')
     db.close()
@@ -292,7 +323,8 @@ describe('backupExportOffer', () => {
     new DatabaseSync(file).close()
     const other = join(dir, 'other.db')
     writeFileSync(other, 'someone else')
-    symlinkSync(other, join(dir, 'tracks.db.backup-export'))
+    mkdirSync(join(dir, 'backup-export'))
+    symlinkSync(other, copyIn(dir))
 
     await expect(offerFor(() => file).getStream(['files', 'tracks.db'], options())).rejects.toThrow(
       'not a backup export copy',
@@ -305,13 +337,13 @@ describe('backupExportOffer', () => {
     new DatabaseSync(file).close()
     const created = exportFor(() => file)
     const stream = await created.offer.getStream(['files', 'tracks.db'], options())
-    expect(existsSync(join(dir, 'tracks.db.backup-export'))).toBe(true)
+    expect(existsSync(copyIn(dir))).toBe(true)
     const reading = expect(finished(stream)).rejects.toThrow('tracks stopped recording')
 
     await created.end()
 
     await reading
-    expect(existsSync(join(dir, 'tracks.db.backup-export'))).toBe(false)
+    expect(existsSync(copyIn(dir))).toBe(false)
   })
 
   it('refuses a copy that finishes after the export was ended', async () => {
@@ -324,7 +356,7 @@ describe('backupExportOffer', () => {
 
     await expect(copying).rejects.toThrow('tracks stopped recording')
     await ending
-    expect(existsSync(join(dir, 'tracks.db.backup-export'))).toBe(false)
+    expect(existsSync(copyIn(dir))).toBe(false)
     await saveTo(await created.offer.getStream(['files', 'tracks.db'], options()), join(dir, 'later.db'))
   })
 
@@ -338,7 +370,7 @@ describe('backupExportOffer', () => {
     await expect(offer.getStream(['files', 'tracks.db'], { signal: controller.signal })).rejects.toThrow(
       'backup stopped',
     )
-    expect(existsSync(join(dir, 'tracks.db.backup-export'))).toBe(false)
+    expect(existsSync(copyIn(dir))).toBe(false)
   })
 })
 

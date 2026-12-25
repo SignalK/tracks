@@ -1,6 +1,6 @@
-import { createReadStream, lstatSync, statSync } from 'node:fs'
+import { createReadStream, lstatSync, readdirSync, rmSync, statSync } from 'node:fs'
 import type { ReadStream } from 'node:fs'
-import { open, realpath, rm, stat, statfs } from 'node:fs/promises'
+import { chmod, lstat, mkdir, open, realpath, rm, stat, statfs } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import type { Readable } from 'node:stream'
 import * as sqlite from 'node:sqlite'
@@ -10,8 +10,18 @@ export const BACKUP_EXPORT_PROPERTY = 'signalk-backup:exporters'
 
 export const BACKUP_FILE = 'tracks.db'
 
-/** Beside the database, so the copy never fills a RAM-backed /tmp; replaced by the next export after a crash. */
-export const COPY_NAME = 'tracks.db.backup-export'
+/**
+ * A folder only Tracks uses, in its data folder: the copy holds the whole history, so it is kept from
+ * other users (0700, 0600), away from the user's files, and on the database's disk rather than in a
+ * RAM-backed /tmp. A crash's leftover is replaced by the next export and deleted by a reset.
+ */
+export const COPY_DIR = 'backup-export'
+const DIR_MODE = 0o700
+const COPY_MODE = 0o600
+
+export function copyPath(dataDir: string): string {
+  return join(dataDir, COPY_DIR, BACKUP_FILE)
+}
 
 /** Free space a copy must leave beside the database, so recording goes on: the larger of the two. */
 const HEADROOM_BYTES = 512 * 1024 * 1024
@@ -81,8 +91,10 @@ export function isLeftoverCopy(copy: string, database: string): boolean {
   let found
   try {
     found = lstatSync(copy)
-  } catch {
-    return false
+  } catch (err) {
+    // Any other error leaves open whether a copy, and the history in it, is there.
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return false
+    throw err
   }
   if (!found.isFile()) return false
   try {
@@ -93,11 +105,36 @@ export function isLeftoverCopy(copy: string, database: string): boolean {
   }
 }
 
-// Created exclusively, so a link or another file at the name makes it fail rather than be written through.
+/**
+ * Empties the export's own folder, such as of a hard link to the database. A link in its place is
+ * removed, never what it leads to; the folder stays, as a database a link names may be created in it.
+ */
+export function clearCopyDir(dataDir: string): void {
+  const dir = join(dataDir, COPY_DIR)
+  let found
+  try {
+    found = lstatSync(dir)
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return
+    throw err
+  }
+  if (!found.isDirectory()) {
+    rmSync(dir)
+    return
+  }
+  for (const entry of readdirSync(dir)) rmSync(join(dir, entry), { recursive: true, force: true })
+}
+
+// Created exclusively in a folder that is a real one, so nothing at the name is ever written through.
 async function claim(copy: string, database: string): Promise<void> {
+  const dir = dirname(copy)
+  await mkdir(dir, { recursive: true, mode: DIR_MODE })
+  const folder = await lstat(dir)
+  if (!folder.isDirectory()) throw new Error(`${dir} is not a folder, so nothing is exported`)
+  await chmod(dir, DIR_MODE)
   if (isLeftoverCopy(copy, database)) await rm(copy)
   try {
-    await (await open(copy, 'wx')).close()
+    await (await open(copy, 'wx', COPY_MODE)).close()
   } catch (err) {
     throw new Error(`${copy} is not a backup export copy, so it is left alone and nothing is exported`, {
       cause: err,
@@ -151,7 +188,7 @@ export function backupExportOffer(
       signal.throwIfAborted()
       copying = true
       const started = generation
-      const copy = join(dirname(file), COPY_NAME)
+      const copy = copyPath(dirname(file))
       let release = (): void => undefined
       running = new Promise((resolve) => {
         release = resolve
@@ -165,9 +202,10 @@ export function backupExportOffer(
         release()
       }
       try {
+        // Before anything at the copy's name is removed or made.
+        await assertRoomFor(dirname(file), await estimate(file), freeSpace)
         await claim(copy, file)
         created = true
-        await assertRoomFor(dirname(file), await estimate(file), freeSpace)
         // Rechecked last, right before SQLite opens: every step above may have waited.
         if (generation !== started) throw new Error('tracks stopped recording')
         signal.throwIfAborted()
