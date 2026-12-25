@@ -1321,16 +1321,48 @@ describe('DELETE /plugins/tracks/database', () => {
     expect(existsSync(join(h.dataDir, 'tracks.db.backup-export'))).toBe(false)
   })
 
-  it('deletes nothing when a backup export copy will not go', async () => {
+  it('leaves what is not a copy at the copy name, and still deletes the database', async () => {
     const h = withTracks([SELF_CONTEXT, [60.1, 24.9]])
-    // A directory, which rmSync refuses without `recursive`.
     mkdirSync(join(h.dataDir, 'tracks.db.backup-export'))
 
-    const res = await request(h.app).delete(DELETE_URL).expect(500)
+    await request(h.app).delete(DELETE_URL).expect(200)
 
-    expect(res.body.message).toBe('Could not delete the track database')
-    await request(h.app).get(`${API}/self/track`).expect(200)
+    expect(statSync(join(h.dataDir, 'tracks.db.backup-export')).isDirectory()).toBe(true)
+    await request(h.app).get(`${API}/self/track`).expect(404)
   })
+
+  it.skipIf(process.platform === 'win32')(
+    'deletes the database normally past a dangling link at the copy name',
+    async () => {
+      const h = withTracks([SELF_CONTEXT, [60.1, 24.9]])
+      symlinkSync(join(h.dataDir, 'nowhere'), join(h.dataDir, 'tracks.db.backup-export'))
+
+      await request(h.app).delete(DELETE_URL).expect(200)
+
+      expect(lstatSync(join(h.dataDir, 'tracks.db.backup-export')).isSymbolicLink()).toBe(true)
+    },
+  )
+
+  it.skipIf(process.platform === 'win32')(
+    'deletes a database the link names by the copy name as the database, sidecars first',
+    async () => {
+      const h = withTracks([SELF_CONTEXT, [60.1, 24.9]])
+      await h.stop()
+      const live = join(h.dataDir, 'tracks.db.backup-export')
+      renameSync(join(h.dataDir, 'tracks.db'), live)
+      for (const suffix of ['-wal', '-shm']) {
+        if (existsSync(join(h.dataDir, `tracks.db${suffix}`)))
+          renameSync(join(h.dataDir, `tracks.db${suffix}`), `${live}${suffix}`)
+      }
+      symlinkSync(live, join(h.dataDir, 'tracks.db'))
+      await h.restart()
+
+      await request(h.app).delete(DELETE_URL).expect(200)
+
+      await request(h.app).get(`${API}/self/track`).expect(404)
+      expect(lstatSync(join(h.dataDir, 'tracks.db')).isSymbolicLink()).toBe(true)
+    },
+  )
 
   it.skipIf(process.platform === 'win32')('keeps the database when a file beside the link will not go', async () => {
     const h = withTracks([SELF_CONTEXT, [60.1, 24.9]])

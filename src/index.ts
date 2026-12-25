@@ -23,7 +23,7 @@ import type { TrackProvider } from './trackProvider.js'
 import { recordedId } from './recycleBin.js'
 import type { TrackApi } from './trackApi.js'
 import { AsyncTrackStore } from './asyncTrackStore.js'
-import { BACKUP_EXPORT_PROPERTY, BACKUP_FILE, COPY_NAME, backupExportOffer } from './backupExport.js'
+import { BACKUP_EXPORT_PROPERTY, BACKUP_FILE, COPY_NAME, backupExportOffer, isLeftoverCopy } from './backupExport.js'
 import type { BackupExport } from './backupExport.js'
 import type { TrackStore } from './store.js'
 import { DEFAULT_MAX_SPEED_KNOTS, GlitchFilter } from './glitchFilter.js'
@@ -1907,8 +1907,9 @@ export default function ThePlugin(app: App): Plugin {
             moved = now !== target
             if (!moved) {
               // First, and not quietly: a copy that would not go leaves the history it holds, so nothing is deleted.
+              // Only a leftover copy: the database at that name is deleted last, as the database.
               const copy = join(dataDir, COPY_NAME)
-              rmSync(copy, { force: true })
+              if (isLeftoverCopy(copy, target)) rmSync(copy)
               // SQLite keeps the -wal and -shm beside the file a link points
               // to, and on Windows beside the link. They go first: refused
               // part way, the delete then leaves a database that opens, rather

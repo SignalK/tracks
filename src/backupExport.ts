@@ -1,6 +1,6 @@
-import { createReadStream } from 'node:fs'
+import { createReadStream, lstatSync, statSync } from 'node:fs'
 import type { ReadStream } from 'node:fs'
-import { lstat, realpath, rm, stat, statfs } from 'node:fs/promises'
+import { open, realpath, rm, stat, statfs } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import type { Readable } from 'node:stream'
 import * as sqlite from 'node:sqlite'
@@ -73,12 +73,35 @@ async function assertRoomFor(
   }
 }
 
-// SQLite writes through a link, so a link at the copy's name, or the database itself there, would be overwritten.
-async function assertOnlyACopyAt(copy: string, database: string): Promise<void> {
-  const found = await lstat(copy).catch(() => undefined)
-  const live = await realpath(database).catch(() => database)
-  if ((found && !found.isFile()) || live === copy) {
-    throw new Error(`${copy} is not a backup export copy, so it is left alone and nothing is exported`)
+/**
+ * Whether the file at the copy's name is a copy a crashed export left: a plain file, by identity not
+ * the database, so neither a link there nor the database reached by another path is ever deleted.
+ */
+export function isLeftoverCopy(copy: string, database: string): boolean {
+  let found
+  try {
+    found = lstatSync(copy)
+  } catch {
+    return false
+  }
+  if (!found.isFile()) return false
+  try {
+    const live = statSync(database)
+    return live.dev !== found.dev || live.ino !== found.ino
+  } catch {
+    return true
+  }
+}
+
+// Created exclusively, so a link or another file at the name makes it fail rather than be written through.
+async function claim(copy: string, database: string): Promise<void> {
+  if (isLeftoverCopy(copy, database)) await rm(copy)
+  try {
+    await (await open(copy, 'wx')).close()
+  } catch (err) {
+    throw new Error(`${copy} is not a backup export copy, so it is left alone and nothing is exported`, {
+      cause: err,
+    })
   }
 }
 
@@ -133,20 +156,21 @@ export function backupExportOffer(
       running = new Promise((resolve) => {
         release = resolve
       })
-      // Only a copy this request wrote is removed: a refused request leaves the name alone.
-      let wrote = false
+      // Only the file this request created is removed: whatever else is at the name is left alone.
+      let created = false
       const done = async (): Promise<void> => {
-        if (wrote) await removeQuietly(copy)
+        if (created) await removeQuietly(copy)
         stream = undefined
         copying = false
         release()
       }
       try {
+        await claim(copy, file)
+        created = true
         await assertRoomFor(dirname(file), await estimate(file), freeSpace)
+        // Rechecked last, right before SQLite opens: every step above may have waited.
         if (generation !== started) throw new Error('tracks stopped recording')
         signal.throwIfAborted()
-        await assertOnlyACopyAt(copy, file)
-        wrote = true
         // Read only, so an export can never create or change the database.
         const source = new sqlite.DatabaseSync(file, { readOnly: true })
         try {

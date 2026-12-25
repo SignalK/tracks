@@ -1,4 +1,14 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -225,15 +235,43 @@ describe('backupExportOffer', () => {
     expect(existsSync(join(dir, 'tracks.db.backup-export'))).toBe(false)
   })
 
-  it('leaves a file at the copy name alone when it refuses the request', async () => {
+  it('replaces a copy a crash left, and leaves nothing when it then refuses', async () => {
     const file = join(dir, 'tracks.db')
     new DatabaseSync(file).close()
-    writeFileSync(join(dir, 'tracks.db.backup-export'), 'not ours to remove')
+    writeFileSync(join(dir, 'tracks.db.backup-export'), 'left by a crash')
     const offer = offerFor(() => file, { statfs: () => Promise.resolve({ bavail: 0, blocks: 1e6, bsize: 4096 }) })
 
     await expect(offer.getStream(['files', 'tracks.db'], options())).rejects.toThrow('not enough free disk space')
-    expect(readFileSync(join(dir, 'tracks.db.backup-export'), 'utf8')).toBe('not ours to remove')
+    expect(existsSync(join(dir, 'tracks.db.backup-export'))).toBe(false)
   })
+
+  it('removes the file it created when SQLite cannot read the database', async () => {
+    const file = join(dir, 'tracks.db')
+    writeFileSync(file, 'not a database')
+
+    await expect(offerFor(() => file).getStream(['files', 'tracks.db'], options())).rejects.toThrow()
+    expect(readdirSync(dir)).toEqual(['tracks.db'])
+  })
+
+  it.skipIf(process.platform === 'win32')(
+    'never touches a database the copy name leads to through a linked data directory',
+    async () => {
+      const real = join(dir, 'real')
+      mkdirSync(real)
+      const live = join(real, 'tracks.db.backup-export')
+      const db = new DatabaseSync(live)
+      db.exec('CREATE TABLE t (x); INSERT INTO t VALUES (1), (2)')
+      db.close()
+      symlinkSync(live, join(real, 'tracks.db'))
+      const linked = join(dir, 'linked')
+      symlinkSync(real, linked)
+
+      await expect(
+        offerFor(() => join(linked, 'tracks.db')).getStream(['files', 'tracks.db'], options()),
+      ).rejects.toThrow('not a backup export copy')
+      expect(rowCount(live)).toBe(2)
+    },
+  )
 
   it.skipIf(process.platform === 'win32')('never writes over a database the copy name leads to', async () => {
     const live = join(dir, 'tracks.db.backup-export')
