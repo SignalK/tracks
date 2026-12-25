@@ -118,7 +118,7 @@ The plugin's configuration page explains each setting.
   the backup's own: an export that would leave less than 512 MB, or 5 % of the disk, free there
   is refused and signalk-backup keeps its last copy. Deleting the whole track database also
   ends a running export and deletes its copy. A version without this export does not know the copy:
-  after going back to one, delete `backup-export.db` beside `tracks.db` if it is there.
+  after going back to one, delete `tracks.db.backup-export` beside `tracks.db` if it is there.
 - **The file does not shrink by itself.** The space of dropped or deleted positions is reused for
   new ones.
 - **Pausing and the finer recording at anchor need `navigation.state`**, from

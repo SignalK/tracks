@@ -1314,17 +1314,17 @@ describe('DELETE /plugins/tracks/database', () => {
 
   it('deletes a backup export copy left beside the database', async () => {
     const h = withTracks([SELF_CONTEXT, [60.1, 24.9]])
-    writeFileSync(join(h.dataDir, 'backup-export.db'), 'old history')
+    writeFileSync(join(h.dataDir, 'tracks.db.backup-export'), 'old history')
 
     await request(h.app).delete(DELETE_URL).expect(200)
 
-    expect(existsSync(join(h.dataDir, 'backup-export.db'))).toBe(false)
+    expect(existsSync(join(h.dataDir, 'tracks.db.backup-export'))).toBe(false)
   })
 
   it('deletes nothing when a backup export copy will not go', async () => {
     const h = withTracks([SELF_CONTEXT, [60.1, 24.9]])
     // A directory, which rmSync refuses without `recursive`.
-    mkdirSync(join(h.dataDir, 'backup-export.db'))
+    mkdirSync(join(h.dataDir, 'tracks.db.backup-export'))
 
     const res = await request(h.app).delete(DELETE_URL).expect(500)
 

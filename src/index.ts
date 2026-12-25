@@ -1907,7 +1907,8 @@ export default function ThePlugin(app: App): Plugin {
             moved = now !== target
             if (!moved) {
               // First, and not quietly: a copy that would not go leaves the history it holds, so nothing is deleted.
-              rmSync(join(dataDir, COPY_NAME), { force: true })
+              const copy = join(dataDir, COPY_NAME)
+              rmSync(copy, { force: true })
               // SQLite keeps the -wal and -shm beside the file a link points
               // to, and on Windows beside the link. They go first: refused
               // part way, the delete then leaves a database that opens, rather

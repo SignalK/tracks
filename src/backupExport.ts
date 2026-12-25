@@ -1,6 +1,6 @@
 import { createReadStream } from 'node:fs'
 import type { ReadStream } from 'node:fs'
-import { realpath, rm, stat, statfs } from 'node:fs/promises'
+import { lstat, realpath, rm, stat, statfs } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import type { Readable } from 'node:stream'
 import * as sqlite from 'node:sqlite'
@@ -11,7 +11,7 @@ export const BACKUP_EXPORT_PROPERTY = 'signalk-backup:exporters'
 export const BACKUP_FILE = 'tracks.db'
 
 /** Beside the database, so the copy never fills a RAM-backed /tmp; replaced by the next export after a crash. */
-export const COPY_NAME = 'backup-export.db'
+export const COPY_NAME = 'tracks.db.backup-export'
 
 /** Free space a copy must leave beside the database, so recording goes on: the larger of the two. */
 const HEADROOM_BYTES = 512 * 1024 * 1024
@@ -73,6 +73,15 @@ async function assertRoomFor(
   }
 }
 
+// SQLite writes through a link, so a link at the copy's name, or the database itself there, would be overwritten.
+async function assertOnlyACopyAt(copy: string, database: string): Promise<void> {
+  const found = await lstat(copy).catch(() => undefined)
+  const live = await realpath(database).catch(() => database)
+  if ((found && !found.isFile()) || live === copy) {
+    throw new Error(`${copy} is not a backup export copy, so it is left alone and nothing is exported`)
+  }
+}
+
 async function removeQuietly(file: string): Promise<void> {
   await rm(file, { force: true }).catch(() => undefined)
 }
@@ -124,8 +133,10 @@ export function backupExportOffer(
       running = new Promise((resolve) => {
         release = resolve
       })
+      // Only a copy this request wrote is removed: a refused request leaves the name alone.
+      let wrote = false
       const done = async (): Promise<void> => {
-        await removeQuietly(copy)
+        if (wrote) await removeQuietly(copy)
         stream = undefined
         copying = false
         release()
@@ -134,6 +145,8 @@ export function backupExportOffer(
         await assertRoomFor(dirname(file), await estimate(file), freeSpace)
         if (generation !== started) throw new Error('tracks stopped recording')
         signal.throwIfAborted()
+        await assertOnlyACopyAt(copy, file)
+        wrote = true
         // Read only, so an export can never create or change the database.
         const source = new sqlite.DatabaseSync(file, { readOnly: true })
         try {
