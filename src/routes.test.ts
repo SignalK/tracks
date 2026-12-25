@@ -1315,7 +1315,7 @@ describe('DELETE /plugins/tracks/database', () => {
 
   const exportDir = (h: TestHarness) => join(h.dataDir, 'backup-export')
 
-  it('deletes a backup export copy left in its folder', async () => {
+  it('deletes a backup export copy a crash left, before the database', async () => {
     const h = withTracks([SELF_CONTEXT, [60.1, 24.9]])
     mkdirSync(exportDir(h))
     writeFileSync(join(exportDir(h), 'tracks.db'), 'old history')
@@ -1323,16 +1323,6 @@ describe('DELETE /plugins/tracks/database', () => {
     await request(h.app).delete(DELETE_URL).expect(200)
 
     expect(readdirSync(exportDir(h))).toEqual([])
-  })
-
-  it('empties the export folder whatever is in it, and deletes the database', async () => {
-    const h = withTracks([SELF_CONTEXT, [60.1, 24.9]])
-    mkdirSync(join(exportDir(h), 'tracks.db'), { recursive: true })
-
-    await request(h.app).delete(DELETE_URL).expect(200)
-
-    expect(readdirSync(exportDir(h))).toEqual([])
-    await request(h.app).get(`${API}/self/track`).expect(404)
   })
 
   it.skipIf(process.platform === 'win32')('removes a hard link to the database in the export folder', async () => {
@@ -1346,49 +1336,47 @@ describe('DELETE /plugins/tracks/database', () => {
     expect(readdirSync(exportDir(h))).toEqual([])
   })
 
-  it.skipIf(process.platform === 'win32')(
-    'deletes the database normally past a dangling link in the export folder',
-    async () => {
-      const h = withTracks([SELF_CONTEXT, [60.1, 24.9]])
-      mkdirSync(exportDir(h))
-      symlinkSync(join(h.dataDir, 'nowhere'), join(exportDir(h), 'tracks.db'))
-
-      await request(h.app).delete(DELETE_URL).expect(200)
-
-      await request(h.app).get(`${API}/self/track`).expect(404)
-    },
-  )
-
-  it('deletes nothing when it cannot tell whether a copy is there', async () => {
+  it.skipIf(process.platform === 'win32')('leaves anything but a plain file at the copy name alone', async () => {
     const h = withTracks([SELF_CONTEXT, [60.1, 24.9]])
-    // A file where the folder belongs: asking for the copy in it fails with ENOTDIR, not ENOENT.
-    writeFileSync(exportDir(h), 'not a folder')
+    mkdirSync(exportDir(h))
+    symlinkSync(join(h.dataDir, 'nowhere'), join(exportDir(h), 'tracks.db'))
 
-    const res = await request(h.app).delete(DELETE_URL).expect(500)
+    await request(h.app).delete(DELETE_URL).expect(200)
 
-    expect(res.body.message).toBe('Could not delete the track database')
-    await request(h.app).get(`${API}/self/track`).expect(200)
+    expect(lstatSync(join(exportDir(h), 'tracks.db')).isSymbolicLink()).toBe(true)
+    await request(h.app).get(`${API}/self/track`).expect(404)
   })
 
-  it.skipIf(process.platform === 'win32')(
-    'deletes a database the link names by the copy name as the database, sidecars first',
-    async () => {
-      const h = withTracks([SELF_CONTEXT, [60.1, 24.9]])
-      await h.stop()
-      mkdirSync(exportDir(h))
-      const live = join(exportDir(h), 'tracks.db')
-      renameSync(join(h.dataDir, 'tracks.db'), live)
-      for (const suffix of ['-wal', '-shm']) {
-        if (existsSync(join(h.dataDir, `tracks.db${suffix}`)))
-          renameSync(join(h.dataDir, `tracks.db${suffix}`), `${live}${suffix}`)
-      }
-      symlinkSync(live, join(h.dataDir, 'tracks.db'))
-      await h.restart()
+  it.skipIf(process.platform === 'win32')('never deletes in a folder the export folder links to', async () => {
+    const h = withTracks([SELF_CONTEXT, [60.1, 24.9]])
+    const other = mkdtempSync(join(tmpdir(), 'sk-tracks-other-'))
+    try {
+      writeFileSync(join(other, 'tracks.db'), 'someone else')
+      symlinkSync(other, exportDir(h))
 
       await request(h.app).delete(DELETE_URL).expect(200)
 
-      await request(h.app).get(`${API}/self/track`).expect(404)
-      expect(lstatSync(join(h.dataDir, 'tracks.db')).isSymbolicLink()).toBe(true)
+      expect(readdirSync(other)).toEqual(['tracks.db'])
+      expect(lstatSync(exportDir(h)).isSymbolicLink()).toBe(true)
+    } finally {
+      rmSync(other, { recursive: true, force: true })
+    }
+  })
+
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
+    'deletes nothing when it cannot tell whether a copy is there',
+    async () => {
+      const h = withTracks([SELF_CONTEXT, [60.1, 24.9]])
+      mkdirSync(exportDir(h))
+      chmodSync(exportDir(h), 0o000)
+      try {
+        const res = await request(h.app).delete(DELETE_URL).expect(500)
+
+        expect(res.body.message).toBe('Could not delete the track database')
+        await request(h.app).get(`${API}/self/track`).expect(200)
+      } finally {
+        chmodSync(exportDir(h), 0o700)
+      }
     },
   )
 

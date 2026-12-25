@@ -1,5 +1,6 @@
 import {
   existsSync,
+  linkSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -298,7 +299,7 @@ describe('backupExportOffer', () => {
 
       await expect(
         offerFor(() => join(linked, 'tracks.db')).getStream(['files', 'tracks.db'], options()),
-      ).rejects.toThrow('not a backup export copy')
+      ).rejects.toThrow('which belongs to the backup export')
       expect(rowCount(live)).toBe(2)
     },
   )
@@ -313,7 +314,7 @@ describe('backupExportOffer', () => {
     symlinkSync(live, file)
 
     await expect(offerFor(() => file).getStream(['files', 'tracks.db'], options())).rejects.toThrow(
-      'not a backup export copy',
+      'which belongs to the backup export',
     )
     expect(rowCount(live)).toBe(2)
   })
@@ -331,6 +332,23 @@ describe('backupExportOffer', () => {
     )
     expect(readFileSync(other, 'utf8')).toBe('someone else')
   })
+
+  it.skipIf(process.platform === 'win32')(
+    'drops a hard link to the database at the copy name, not the database',
+    async () => {
+      const file = join(dir, 'tracks.db')
+      const live = new DatabaseSync(file)
+      live.exec('CREATE TABLE t (x); INSERT INTO t VALUES (1), (2)')
+      live.close()
+      mkdirSync(join(dir, 'backup-export'))
+      linkSync(file, copyIn(dir))
+
+      await saveTo(await offerFor(() => file).getStream(['files', 'tracks.db'], options()), join(dir, 'restored.db'))
+
+      expect(rowCount(file)).toBe(2)
+      expect(rowCount(join(dir, 'restored.db'))).toBe(2)
+    },
+  )
 
   it('ends an export that is being read and removes its copy', async () => {
     const file = join(dir, 'tracks.db')

@@ -1,7 +1,8 @@
-import { createReadStream, lstatSync, readdirSync, rmSync, statSync } from 'node:fs'
+import { createReadStream, lstatSync, realpathSync } from 'node:fs'
+import type { Stats } from 'node:fs'
 import type { ReadStream } from 'node:fs'
-import { chmod, lstat, mkdir, open, realpath, rm, stat, statfs } from 'node:fs/promises'
-import { dirname, join } from 'node:path'
+import { chmod, mkdir, open, realpath, rm, stat, statfs } from 'node:fs/promises'
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import type { Readable } from 'node:stream'
 import * as sqlite from 'node:sqlite'
 
@@ -19,7 +20,7 @@ export const COPY_DIR = 'backup-export'
 const DIR_MODE = 0o700
 const COPY_MODE = 0o600
 
-export function copyPath(dataDir: string): string {
+function copyPath(dataDir: string): string {
   return join(dataDir, COPY_DIR, BACKUP_FILE)
 }
 
@@ -83,56 +84,54 @@ async function assertRoomFor(
   }
 }
 
-/**
- * Whether the file at the copy's name is a copy a crashed export left: a plain file, by identity not
- * the database, so neither a link there nor the database reached by another path is ever deleted.
- */
-export function isLeftoverCopy(copy: string, database: string): boolean {
-  let found
+function lstatIfThere(path: string): Stats | undefined {
   try {
-    found = lstatSync(copy)
+    return lstatSync(path)
   } catch (err) {
     // Any other error leaves open whether a copy, and the history in it, is there.
-    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return false
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return undefined
     throw err
   }
-  if (!found.isFile()) return false
+}
+
+function resolved(path: string): string {
   try {
-    const live = statSync(database)
-    return live.dev !== found.dev || live.ino !== found.ino
+    return realpathSync(path)
   } catch {
-    return true
+    return resolve(path)
   }
+}
+
+function databaseInside(dir: string, database: string): boolean {
+  const rel = relative(resolved(dir), resolved(database))
+  return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel))
 }
 
 /**
- * Empties the export's own folder, such as of a hard link to the database. A link in its place is
- * removed, never what it leads to; the folder stays, as a database a link names may be created in it.
+ * The copy a crashed export left, to be removed before a new one or a reset: only the plain file of
+ * the copy's own name, only in a real folder of the export's own, and never where the database lies.
+ * A hard link to the database there goes too, which only drops that second name.
  */
-export function clearCopyDir(dataDir: string): void {
+export function staleCopy(dataDir: string, database: string): string | undefined {
   const dir = join(dataDir, COPY_DIR)
-  let found
-  try {
-    found = lstatSync(dir)
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return
-    throw err
-  }
-  if (!found.isDirectory()) {
-    rmSync(dir)
-    return
-  }
-  for (const entry of readdirSync(dir)) rmSync(join(dir, entry), { recursive: true, force: true })
+  if (!lstatIfThere(dir)?.isDirectory() || databaseInside(dir, database)) return undefined
+  const copy = join(dir, BACKUP_FILE)
+  return lstatIfThere(copy)?.isFile() ? copy : undefined
 }
 
-// Created exclusively in a folder that is a real one, so nothing at the name is ever written through.
+// Created exclusively, in a real folder of the export's own, so nothing at the name is ever written through.
 async function claim(copy: string, database: string): Promise<void> {
   const dir = dirname(copy)
   await mkdir(dir, { recursive: true, mode: DIR_MODE })
-  const folder = await lstat(dir)
-  if (!folder.isDirectory()) throw new Error(`${dir} is not a folder, so nothing is exported`)
+  if (!lstatIfThere(dir)?.isDirectory()) {
+    throw new Error(`${dir} is not a folder of the backup export's own, so nothing is exported`)
+  }
+  if (databaseInside(dir, database)) {
+    throw new Error(`tracks.db lies in ${dir}, which belongs to the backup export, so nothing is exported`)
+  }
   await chmod(dir, DIR_MODE)
-  if (isLeftoverCopy(copy, database)) await rm(copy)
+  const stale = staleCopy(dirname(dir), database)
+  if (stale) await rm(stale)
   try {
     await (await open(copy, 'wx', COPY_MODE)).close()
   } catch (err) {
