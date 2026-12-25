@@ -16,6 +16,7 @@ import { get } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { finished } from 'node:stream/promises'
 import zlib from 'node:zlib'
 import type { Gzip } from 'node:zlib'
 import compression from 'compression'
@@ -41,6 +42,8 @@ const following = vi.hoisted(() => ({
   before: undefined as (() => Promise<unknown>) | undefined,
   /** Run once, before the next disk space check, so a test can act while an export is being prepared. */
   beforeStatfs: undefined as (() => Promise<unknown>) | undefined,
+  /** Run once, before the next asynchronous `rm`, as when an export removes its copy. */
+  beforeRm: undefined as (() => unknown) | undefined,
 }))
 vi.mock('node:fs/promises', async (importOriginal) => {
   const fs = await importOriginal<typeof import('node:fs/promises')>()
@@ -51,6 +54,12 @@ vi.mock('node:fs/promises', async (importOriginal) => {
       following.before = undefined
       await before?.()
       return fs.realpath(...args)
+    },
+    rm: async (...args: Parameters<typeof fs.rm>) => {
+      const before = following.beforeRm
+      following.beforeRm = undefined
+      before?.()
+      return fs.rm(...args)
     },
     statfs: async (...args: Parameters<typeof fs.statfs>) => {
       const before = following.beforeStatfs
@@ -68,6 +77,7 @@ const heldCloses: (() => void)[] = []
 afterEach(async () => {
   following.before = undefined
   following.beforeStatfs = undefined
+  following.beforeRm = undefined
   for (const release of heldCloses.splice(0)) release()
   await harness?.stop()
   harness = undefined
@@ -1327,6 +1337,24 @@ describe('DELETE /plugins/tracks/database', () => {
   )
 
   const exportDir = (h: TestHarness) => join(h.dataDir, 'backup-export')
+
+  it('ends a backup export being read before it stops recording for a delete', async () => {
+    const h = withTracks([SELF_CONTEXT, [60.1, 24.9]])
+    await request(h.app).get(`${API}/self/track`).expect(200)
+    const offer = h.propertyValues.find(({ name }) => name === BACKUP_EXPORT_PROPERTY)?.value as BackupExportOffer
+    const stream = await offer.getStream(['files', 'tracks.db'], { signal: new AbortController().signal })
+    const reading = finished(stream).catch((err: unknown) => err)
+    let recordingWhenRemoved: boolean | undefined
+    following.beforeRm = () => {
+      recordingWhenRemoved = h.store() !== undefined
+    }
+
+    await request(h.app).delete(DELETE_URL).expect(200)
+
+    expect(await reading).toBeInstanceOf(Error)
+    expect(recordingWhenRemoved).toBe(true)
+    expect(existsSync(join(exportDir(h), 'tracks.db'))).toBe(false)
+  })
 
   it('refuses a delete while a backup export is being prepared, and keeps recording', async () => {
     const h = withTracks([SELF_CONTEXT, [60.1, 24.9]])

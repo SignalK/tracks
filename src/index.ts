@@ -1898,11 +1898,18 @@ export default function ThePlugin(app: App): Plugin {
             })
             return
           }
+          // Its copy holds the history being deleted. Ended while recording goes on: `resetting` admits no new
+          // export meanwhile, so none is left for the stop.
+          await backupExport?.end()
+          if (lifecycle !== asked) {
+            res
+              .status(409)
+              .json({ message: 'The plugin was restarted or stopped while the delete waited; nothing was deleted.' })
+            return
+          }
           const stopping = plugin.stop()
           const stopped = lifecycle
           await stopping
-          // Its copy holds the history being deleted.
-          await backupExport?.end()
           if (lifecycle !== stopped) {
             // The server's restart or stop wins: removing the file under a
             // store it opened, or starting a plugin it stopped, would leave
