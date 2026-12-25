@@ -133,6 +133,7 @@ export function backupExportOffer(
       try {
         await assertRoomFor(dirname(file), await estimate(file), freeSpace)
         if (generation !== started) throw new Error('tracks stopped recording')
+        signal.throwIfAborted()
         // Read only, so an export can never create or change the database.
         const source = new sqlite.DatabaseSync(file, { readOnly: true })
         try {

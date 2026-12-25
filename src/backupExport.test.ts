@@ -207,6 +207,24 @@ describe('backupExportOffer', () => {
     expect(existsSync(join(dir, 'backup-export.db'))).toBe(false)
   })
 
+  it('does not copy when the backup is cancelled during the disk check', async () => {
+    const file = join(dir, 'tracks.db')
+    // Not a database: a copy that started would fail with SQLite's error, not the cancellation.
+    writeFileSync(file, 'not a database')
+    const controller = new AbortController()
+    const offer = offerFor(() => file, {
+      statfs: () => {
+        controller.abort(new Error('backup stopped'))
+        return Promise.resolve({ bavail: 1e9, blocks: 1e9, bsize: 4096 })
+      },
+    })
+
+    await expect(offer.getStream(['files', 'tracks.db'], { signal: controller.signal })).rejects.toThrow(
+      'backup stopped',
+    )
+    expect(existsSync(join(dir, 'backup-export.db'))).toBe(false)
+  })
+
   it('ends an export that is being read and removes its copy', async () => {
     const file = join(dir, 'tracks.db')
     new DatabaseSync(file).close()
