@@ -95,19 +95,24 @@ function lstatIfThere(path: string): Stats | undefined {
   }
 }
 
-// As SQLite sees the path, the same way the reset follows links to the database.
-function resolved(path: string): string {
+/**
+ * As SQLite sees the path, the same way the reset follows links to the database. Only where
+ * `missing` allows is a path that is not there taken as written: any other error, or an export's
+ * database whose link went while it was open, could hide where a live database is.
+ */
+function resolved(path: string, missing: Missing): string {
   try {
     return realpathSync.native(path)
   } catch (err) {
-    // Only a path that is not there may be taken as written: any other error could hide where a live database is.
-    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return resolve(path)
+    if (missing === 'asWritten' && (err as NodeJS.ErrnoException).code === 'ENOENT') return resolve(path)
     throw err
   }
 }
 
-function databaseInside(dir: string, database: string): boolean {
-  const rel = relative(resolved(dir), resolved(database))
+type Missing = 'asWritten' | 'refuse'
+
+function databaseInside(dir: string, database: string, missing: Missing): boolean {
+  const rel = relative(resolved(dir, missing), resolved(database, missing))
   return rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel))
 }
 
@@ -119,12 +124,12 @@ function databaseInside(dir: string, database: string): boolean {
 /** Whether the database lies in the export's own folder, a layout neither the export nor a reset takes. */
 export function databaseInCopyFolder(dataDir: string, database: string): boolean {
   const dir = join(dataDir, COPY_DIR)
-  return lstatIfThere(dir)?.isDirectory() === true && databaseInside(dir, database)
+  return lstatIfThere(dir)?.isDirectory() === true && databaseInside(dir, database, 'asWritten')
 }
 
-export function staleCopy(dataDir: string, database: string): string | undefined {
+export function staleCopy(dataDir: string, database: string, missing: Missing = 'asWritten'): string | undefined {
   const dir = join(dataDir, COPY_DIR)
-  if (!lstatIfThere(dir)?.isDirectory() || databaseInside(dir, database)) return undefined
+  if (!lstatIfThere(dir)?.isDirectory() || databaseInside(dir, database, missing)) return undefined
   const copy = join(dir, BACKUP_FILE)
   return lstatIfThere(copy)?.isFile() ? copy : undefined
 }
@@ -136,11 +141,12 @@ async function claim(copy: string, database: string, stillWanted: () => void): P
   if (!lstatIfThere(dir)?.isDirectory()) {
     throw new Error(`${dir} is not a folder of the backup export's own, so nothing is exported`)
   }
-  if (databaseInside(dir, database)) {
+  // A recording database is always there, so one that cannot be found exports nothing and removes nothing.
+  if (databaseInside(dir, database, 'refuse')) {
     throw new Error(`tracks.db lies in ${dir}, which belongs to the backup export, so nothing is exported`)
   }
   await chmod(dir, DIR_MODE)
-  const stale = staleCopy(dirname(dir), database)
+  const stale = staleCopy(dirname(dir), database, 'refuse')
   // Not even a leftover goes for an export that was stopped or cancelled meanwhile.
   stillWanted()
   if (stale) await rm(stale)

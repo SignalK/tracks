@@ -9,6 +9,7 @@ import {
   rmSync,
   statSync,
   symlinkSync,
+  unlinkSync,
   writeFileSync,
 } from 'node:fs'
 import { once } from 'node:events'
@@ -441,6 +442,24 @@ describe('backupExportOffer', () => {
       }
     },
   )
+
+  it('deletes nothing when the link to an open database goes', async () => {
+    mkdirSync(join(dir, 'backup-export'))
+    const live = copyIn(dir)
+    const db = new DatabaseSync(live)
+    try {
+      db.exec('CREATE TABLE t (x); INSERT INTO t VALUES (1)')
+      symlinkSync('backup-export/tracks.db', join(dir, 'tracks.db'))
+      unlinkSync(join(dir, 'tracks.db'))
+
+      await expect(offerFor(() => join(dir, 'tracks.db')).getStream(['files', 'tracks.db'], options())).rejects.toThrow(
+        'ENOENT',
+      )
+      expect(existsSync(live)).toBe(true)
+    } finally {
+      db.close()
+    }
+  })
 
   it('ends an export that is being read and removes its copy', async () => {
     const file = join(dir, 'tracks.db')
