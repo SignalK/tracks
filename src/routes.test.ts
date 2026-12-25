@@ -1363,6 +1363,28 @@ describe('DELETE /plugins/tracks/database', () => {
     }
   })
 
+  it.skipIf(process.platform === 'win32')(
+    'refuses to delete a database in the export folder, deleting nothing',
+    async () => {
+      const h = withTracks([SELF_CONTEXT, [60.1, 24.9]])
+      await h.stop()
+      mkdirSync(exportDir(h))
+      const live = join(exportDir(h), 'tracks.db')
+      renameSync(join(h.dataDir, 'tracks.db'), live)
+      for (const suffix of ['-wal', '-shm']) {
+        const side = join(h.dataDir, `tracks.db${suffix}`)
+        if (existsSync(side)) renameSync(side, `${live}${suffix}`)
+      }
+      symlinkSync(live, join(h.dataDir, 'tracks.db'))
+      await h.restart()
+
+      const res = await request(h.app).delete(DELETE_URL).expect(409)
+
+      expect(res.body.message).toMatch(/backup-export folder/)
+      await request(h.app).get(`${API}/self/track`).expect(200)
+    },
+  )
+
   it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
     'deletes nothing when it cannot tell whether a copy is there',
     async () => {

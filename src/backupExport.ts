@@ -2,7 +2,7 @@ import { createReadStream, lstatSync, realpathSync } from 'node:fs'
 import type { Stats } from 'node:fs'
 import type { ReadStream } from 'node:fs'
 import { chmod, mkdir, open, realpath, rm, stat, statfs } from 'node:fs/promises'
-import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import type { Readable } from 'node:stream'
 import * as sqlite from 'node:sqlite'
 
@@ -53,6 +53,7 @@ export interface BackupExport {
 
 export interface BackupExportDeps {
   statfs?: (dir: string) => Promise<{ bavail: number; blocks: number; bsize: number }>
+  warn?: (msg: string) => void
 }
 
 // Absent before Node 22.16.
@@ -94,9 +95,10 @@ function lstatIfThere(path: string): Stats | undefined {
   }
 }
 
+// As SQLite sees the path, the same way the reset follows links to the database.
 function resolved(path: string): string {
   try {
-    return realpathSync(path)
+    return realpathSync.native(path)
   } catch {
     return resolve(path)
   }
@@ -104,7 +106,7 @@ function resolved(path: string): string {
 
 function databaseInside(dir: string, database: string): boolean {
   const rel = relative(resolved(dir), resolved(database))
-  return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel))
+  return rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel))
 }
 
 /**
@@ -112,6 +114,12 @@ function databaseInside(dir: string, database: string): boolean {
  * the copy's own name, only in a real folder of the export's own, and never where the database lies.
  * A hard link to the database there goes too, which only drops that second name.
  */
+/** Whether the database lies in the export's own folder, a layout neither the export nor a reset takes. */
+export function databaseInCopyFolder(dataDir: string, database: string): boolean {
+  const dir = join(dataDir, COPY_DIR)
+  return lstatIfThere(dir)?.isDirectory() === true && databaseInside(dir, database)
+}
+
 export function staleCopy(dataDir: string, database: string): string | undefined {
   const dir = join(dataDir, COPY_DIR)
   if (!lstatIfThere(dir)?.isDirectory() || databaseInside(dir, database)) return undefined
@@ -120,7 +128,7 @@ export function staleCopy(dataDir: string, database: string): string | undefined
 }
 
 // Created exclusively, in a real folder of the export's own, so nothing at the name is ever written through.
-async function claim(copy: string, database: string): Promise<void> {
+async function claim(copy: string, database: string, stillWanted: () => void): Promise<void> {
   const dir = dirname(copy)
   await mkdir(dir, { recursive: true, mode: DIR_MODE })
   if (!lstatIfThere(dir)?.isDirectory()) {
@@ -131,6 +139,8 @@ async function claim(copy: string, database: string): Promise<void> {
   }
   await chmod(dir, DIR_MODE)
   const stale = staleCopy(dirname(dir), database)
+  // Not even a leftover goes for an export that was stopped or cancelled meanwhile.
+  stillWanted()
   if (stale) await rm(stale)
   try {
     await (await open(copy, 'wx', COPY_MODE)).close()
@@ -141,8 +151,11 @@ async function claim(copy: string, database: string): Promise<void> {
   }
 }
 
-async function removeQuietly(file: string): Promise<void> {
-  await rm(file, { force: true }).catch(() => undefined)
+// Not awaited by a stop; a copy left behind is reported, and the next export or a reset removes it.
+async function removeCopy(file: string, warn: (msg: string) => void): Promise<void> {
+  await rm(file, { force: true }).catch((err: unknown) => {
+    warn(`Could not remove the backup export copy ${file}: ${err instanceof Error ? err.message : String(err)}`)
+  })
 }
 
 /**
@@ -158,7 +171,7 @@ async function removeQuietly(file: string): Promise<void> {
 export function backupExportOffer(
   pluginId: string,
   database: () => string | undefined,
-  { statfs: freeSpace = statfs }: BackupExportDeps = {},
+  { statfs: freeSpace = statfs, warn = () => undefined }: BackupExportDeps = {},
 ): BackupExport | undefined {
   if (!backup) return undefined
   let copying = false
@@ -195,7 +208,7 @@ export function backupExportOffer(
       // Only the file this request created is removed: whatever else is at the name is left alone.
       let created = false
       const done = async (): Promise<void> => {
-        if (created) await removeQuietly(copy)
+        if (created) await removeCopy(copy, warn)
         stream = undefined
         copying = false
         release()
@@ -203,7 +216,10 @@ export function backupExportOffer(
       try {
         // Before anything at the copy's name is removed or made.
         await assertRoomFor(dirname(file), await estimate(file), freeSpace)
-        await claim(copy, file)
+        await claim(copy, file, () => {
+          if (generation !== started) throw new Error('tracks stopped recording')
+          signal.throwIfAborted()
+        })
         created = true
         // Rechecked last, right before SQLite opens: every step above may have waited.
         if (generation !== started) throw new Error('tracks stopped recording')

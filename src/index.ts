@@ -23,7 +23,13 @@ import type { TrackProvider } from './trackProvider.js'
 import { recordedId } from './recycleBin.js'
 import type { TrackApi } from './trackApi.js'
 import { AsyncTrackStore } from './asyncTrackStore.js'
-import { BACKUP_EXPORT_PROPERTY, BACKUP_FILE, backupExportOffer, staleCopy } from './backupExport.js'
+import {
+  BACKUP_EXPORT_PROPERTY,
+  BACKUP_FILE,
+  backupExportOffer,
+  databaseInCopyFolder,
+  staleCopy,
+} from './backupExport.js'
 import type { BackupExport } from './backupExport.js'
 import type { TrackStore } from './store.js'
 import { DEFAULT_MAX_SPEED_KNOTS, GlitchFilter } from './glitchFilter.js'
@@ -860,12 +866,16 @@ export default function ThePlugin(app: App): Plugin {
         return
       }
       if (!backupExport && app.emitPropertyValue) {
-        backupExport = backupExportOffer(PLUGIN_ID, () => {
-          const dir = app.getDataDirPath?.()
-          return tracks !== undefined && tracks === readyStore && !resetting && storageError === undefined && dir
-            ? join(dir, BACKUP_FILE)
-            : undefined
-        })
+        backupExport = backupExportOffer(
+          PLUGIN_ID,
+          () => {
+            const dir = app.getDataDirPath?.()
+            return tracks !== undefined && tracks === readyStore && !resetting && storageError === undefined && dir
+              ? join(dir, BACKUP_FILE)
+              : undefined
+          },
+          { warn: (msg) => app.error(msg) },
+        )
         if (backupExport) app.emitPropertyValue(BACKUP_EXPORT_PROPERTY, backupExport.offer)
       }
       onStop.push(
@@ -1871,6 +1881,14 @@ export default function ThePlugin(app: App): Plugin {
             res
               .status(409)
               .json({ message: 'The plugin was restarted or stopped while the delete waited; nothing was deleted.' })
+            return
+          }
+          // Old copies or hard links there could keep the history a reset reports deleted.
+          if (databaseInCopyFolder(dataDir, target)) {
+            res.status(409).json({
+              message:
+                "The track database lies in Tracks' backup-export folder, which belongs to the backup export; move it out of there first. Nothing was deleted.",
+            })
             return
           }
           const stopping = plugin.stop()

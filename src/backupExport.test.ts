@@ -10,6 +10,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from 'node:fs'
+import { once } from 'node:events'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -349,6 +350,75 @@ describe('backupExportOffer', () => {
       expect(rowCount(join(dir, 'restored.db'))).toBe(2)
     },
   )
+
+  it.skipIf(process.platform === 'win32')('sees a database in a folder named like ".." inside its own', async () => {
+    const inner = join(dir, 'backup-export', '..private')
+    mkdirSync(inner, { recursive: true })
+    const live = join(inner, 'tracks.db')
+    const db = new DatabaseSync(live)
+    db.exec('CREATE TABLE t (x); INSERT INTO t VALUES (1)')
+    db.close()
+    symlinkSync(live, join(dir, 'tracks.db'))
+
+    await expect(offerFor(() => join(dir, 'tracks.db')).getStream(['files', 'tracks.db'], options())).rejects.toThrow(
+      'which belongs to the backup export',
+    )
+    expect(rowCount(live)).toBe(1)
+  })
+
+  it.skipIf(process.platform === 'win32')('follows a link through another link and ".." to the database', async () => {
+    mkdirSync(join(dir, 'backup-export'))
+    mkdirSync(join(dir, 'sub'))
+    const live = copyIn(dir)
+    const db = new DatabaseSync(live)
+    db.exec('CREATE TABLE t (x); INSERT INTO t VALUES (1)')
+    db.close()
+    symlinkSync(join(dir, 'sub'), join(dir, 'hop'))
+    symlinkSync('hop/../backup-export/tracks.db', join(dir, 'via'))
+    symlinkSync('via', join(dir, 'tracks.db'))
+
+    await expect(offerFor(() => join(dir, 'tracks.db')).getStream(['files', 'tracks.db'], options())).rejects.toThrow(
+      'which belongs to the backup export',
+    )
+    expect(rowCount(live)).toBe(1)
+  })
+
+  it('keeps a leftover when the backup is cancelled before it would be removed', async () => {
+    const file = join(dir, 'tracks.db')
+    new DatabaseSync(file).close()
+    mkdirSync(join(dir, 'backup-export'))
+    writeFileSync(copyIn(dir), 'left by a crash')
+    const controller = new AbortController()
+    const offer = offerFor(() => file, {
+      statfs: () => {
+        controller.abort(new Error('backup stopped'))
+        return Promise.resolve({ bavail: 1e9, blocks: 1e9, bsize: 4096 })
+      },
+    })
+
+    await expect(offer.getStream(['files', 'tracks.db'], { signal: controller.signal })).rejects.toThrow(
+      'backup stopped',
+    )
+    expect(readFileSync(copyIn(dir), 'utf8')).toBe('left by a crash')
+  })
+
+  it.skipIf(process.platform === 'win32')('warns when its copy cannot be removed after the export', async () => {
+    const file = join(dir, 'tracks.db')
+    new DatabaseSync(file).close()
+    const warnings: string[] = []
+    const stream = await offerFor(() => file, { warn: (m) => warnings.push(m) }).getStream(
+      ['files', 'tracks.db'],
+      options(),
+    )
+    await once(stream, 'ready')
+    // A folder where the copy was, which rm refuses without `recursive`; the open stream still reads the copy.
+    rmSync(copyIn(dir), { force: true })
+    mkdirSync(join(copyIn(dir), 'x'), { recursive: true })
+    await saveTo(stream, join(dir, 'restored.db'))
+    await new Promise((resolve) => setTimeout(resolve, 20))
+
+    expect(warnings).toEqual([expect.stringContaining('Could not remove the backup export copy')])
+  })
 
   it('ends an export that is being read and removes its copy', async () => {
     const file = join(dir, 'tracks.db')
