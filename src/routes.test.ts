@@ -1386,6 +1386,30 @@ describe('DELETE /plugins/tracks/database', () => {
   )
 
   it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
+    'deletes nothing when the link to the database cannot be followed',
+    async () => {
+      const h = withTracks([SELF_CONTEXT, [60.1, 24.9]])
+      await h.stop()
+      mkdirSync(exportDir(h))
+      const live = join(exportDir(h), 'tracks.db')
+      renameSync(join(h.dataDir, 'tracks.db'), live)
+      mkdirSync(join(h.dataDir, 'gate'))
+      symlinkSync('../backup-export/tracks.db', join(h.dataDir, 'gate', 'onward'))
+      symlinkSync('gate/onward', join(h.dataDir, 'tracks.db'))
+      await h.restart()
+      chmodSync(join(h.dataDir, 'gate'), 0o000)
+      try {
+        const res = await request(h.app).delete(DELETE_URL)
+
+        expect(res.status).toBeGreaterThanOrEqual(409)
+        expect(existsSync(live)).toBe(true)
+      } finally {
+        chmodSync(join(h.dataDir, 'gate'), 0o700)
+      }
+    },
+  )
+
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
     'deletes nothing when it cannot tell whether a copy is there',
     async () => {
       const h = withTracks([SELF_CONTEXT, [60.1, 24.9]])

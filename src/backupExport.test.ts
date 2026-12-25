@@ -1,4 +1,5 @@
 import {
+  chmodSync,
   existsSync,
   linkSync,
   mkdirSync,
@@ -406,19 +407,40 @@ describe('backupExportOffer', () => {
     const file = join(dir, 'tracks.db')
     new DatabaseSync(file).close()
     const warnings: string[] = []
-    const stream = await offerFor(() => file, { warn: (m) => warnings.push(m) }).getStream(
-      ['files', 'tracks.db'],
-      options(),
-    )
+    const created = exportFor(() => file, { warn: (m) => warnings.push(m) })
+    const stream = await created.offer.getStream(['files', 'tracks.db'], options())
     await once(stream, 'ready')
     // A folder where the copy was, which rm refuses without `recursive`; the open stream still reads the copy.
     rmSync(copyIn(dir), { force: true })
     mkdirSync(join(copyIn(dir), 'x'), { recursive: true })
     await saveTo(stream, join(dir, 'restored.db'))
-    await new Promise((resolve) => setTimeout(resolve, 20))
+    await created.end()
 
     expect(warnings).toEqual([expect.stringContaining('Could not remove the backup export copy')])
   })
+
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
+    'deletes nothing when a link to the database cannot be followed',
+    async () => {
+      mkdirSync(join(dir, 'backup-export'))
+      const live = copyIn(dir)
+      const db = new DatabaseSync(live)
+      db.exec('CREATE TABLE t (x); INSERT INTO t VALUES (1)')
+      mkdirSync(join(dir, 'gate'))
+      symlinkSync('../backup-export/tracks.db', join(dir, 'gate', 'onward'))
+      symlinkSync('gate/onward', join(dir, 'tracks.db'))
+      chmodSync(join(dir, 'gate'), 0o000)
+      try {
+        await expect(
+          offerFor(() => join(dir, 'tracks.db')).getStream(['files', 'tracks.db'], options()),
+        ).rejects.toThrow('EACCES')
+        expect(existsSync(live)).toBe(true)
+      } finally {
+        chmodSync(join(dir, 'gate'), 0o700)
+        db.close()
+      }
+    },
+  )
 
   it('ends an export that is being read and removes its copy', async () => {
     const file = join(dir, 'tracks.db')

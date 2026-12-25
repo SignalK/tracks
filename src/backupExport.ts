@@ -99,8 +99,10 @@ function lstatIfThere(path: string): Stats | undefined {
 function resolved(path: string): string {
   try {
     return realpathSync.native(path)
-  } catch {
-    return resolve(path)
+  } catch (err) {
+    // Only a path that is not there may be taken as written: any other error could hide where a live database is.
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return resolve(path)
+    throw err
   }
 }
 
@@ -215,7 +217,9 @@ export function backupExportOffer(
       }
       try {
         // Before anything at the copy's name is removed or made.
-        await assertRoomFor(dirname(file), await estimate(file), freeSpace)
+        // Measured where the copy goes, which may be a disk of its own.
+        await mkdir(dirname(copy), { recursive: true, mode: DIR_MODE })
+        await assertRoomFor(dirname(copy), await estimate(file), freeSpace)
         await claim(copy, file, () => {
           if (generation !== started) throw new Error('tracks stopped recording')
           signal.throwIfAborted()
