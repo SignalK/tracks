@@ -110,6 +110,19 @@ The plugin's configuration page explains each setting.
     tries again at its next start.
 - **Simplified positions are gone for good.** To keep every position, keep a copy elsewhere: a
   GPX export, a backup of `tracks.db`, or a history provider.
+- **Backups with signalk-backup.** A plain copy of `tracks.db` can miss the positions still in
+  its write-ahead log (`tracks.db-wal`). The plugin offers signalk-backup a complete copy of the
+  file instead, made while recording goes on: turn on the export of other plugins' data in
+  signalk-backup's database export settings. It needs Node 22.16 or newer. The copy is made
+  beside `tracks.db` before signalk-backup reads it, so that disk needs room for it as well as
+  the backup's own: an export that would leave less than 512 MB, or 5 % of the disk, free there
+  is refused and signalk-backup keeps its last copy. Deleting the whole track database also
+  ends a running export and deletes its copy. The copy is `backup-export/tracks.db` in Tracks' data folder,
+  which belongs to Tracks: keep nothing of your own there, and do not let `tracks.db` link into
+  it (the export refuses then, until the database is moved out). If `backup-export` is a disk of its own, have it mounted when deleting the track database, or a copy on it stays. After going back to a version without this
+  export, a copy left by a crash can stay: it holds the history as of that export, and a later
+  version removes it. To delete it by hand, first check that `backup-export` is a real folder and
+  not a link, and that `tracks.db` does not link into it.
 - **The file does not shrink by itself.** The space of dropped or deleted positions is reused for
   new ones.
 - **Pausing and the finer recording at anchor need `navigation.state`**, from

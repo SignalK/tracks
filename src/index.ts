@@ -23,6 +23,14 @@ import type { TrackProvider } from './trackProvider.js'
 import { recordedId } from './recycleBin.js'
 import type { TrackApi } from './trackApi.js'
 import { AsyncTrackStore } from './asyncTrackStore.js'
+import {
+  BACKUP_EXPORT_PROPERTY,
+  BACKUP_FILE,
+  backupExportOffer,
+  EXPORT_END_WAIT_MS,
+  staleCopy,
+} from './backupExport.js'
+import type { BackupExport } from './backupExport.js'
 import type { TrackStore } from './store.js'
 import { DEFAULT_MAX_SPEED_KNOTS, GlitchFilter } from './glitchFilter.js'
 import { importStatus, runHistoryImport } from './historyImport.js'
@@ -175,6 +183,8 @@ interface App {
    * `stop()` here must not do it a second time.
    */
   registerTrackApiProvider?: (provider: TrackApi) => void
+  /** Absent on older servers, where signalk-backup is offered no export. */
+  emitPropertyValue?: (name: string, value: unknown) => void
   config?: {
     settings?: {
       historyApi?: { defaultProvider?: string }
@@ -567,6 +577,10 @@ export default function ThePlugin(app: App): Plugin {
   /** The configuration the plugin runs with, while it runs. */
   let startedWith: TracksPluginConfig | undefined
   let resetting = false
+  /** PropertyValues are kept for good and capped server-wide, while every config save restarts the plugin. */
+  let backupExport: BackupExport | undefined
+  /** The store whose worker has set up the database, which a backup export may copy. */
+  let readyStore: TrackStore | undefined
   /**
    * Counts start() and stop() calls. A delete of the whole database stops the
    * plugin itself, and the server can stop or restart it meanwhile, on a
@@ -840,9 +854,29 @@ export default function ThePlugin(app: App): Plugin {
           },
         )
         tracks = starting
+        // Until then the worker may still be setting the file up.
+        void starting.ready.then(
+          () => {
+            if (tracks === starting) readyStore = starting
+          },
+          () => {},
+        )
       } catch (err) {
         app.error(`Could not open the track database in ${dataDir}: ${errorDetail(err)}`)
         return
+      }
+      if (!backupExport && app.emitPropertyValue) {
+        backupExport = backupExportOffer(
+          PLUGIN_ID,
+          () => {
+            const dir = app.getDataDirPath?.()
+            return tracks !== undefined && tracks === readyStore && !resetting && storageError === undefined && dir
+              ? join(dir, BACKUP_FILE)
+              : undefined
+          },
+          { warn: (msg) => app.error(msg) },
+        )
+        if (backupExport) app.emitPropertyValue(BACKUP_EXPORT_PROPERTY, backupExport.offer)
       }
       onStop.push(
         app.streambundle.getBus('navigation.position').onValue((update: ContextPosition): void => {
@@ -1033,6 +1067,8 @@ export default function ThePlugin(app: App): Plugin {
       onStop = []
       if (historyImport) historyImport.stop = true
       gpxUpload = undefined
+      // An export admitted before the stop must not go on reading a file the next start may no longer use.
+      void backupExport?.end()
       // Forget which sources were seen: the point of a restart is often to
       // apply a source priority change, and carrying the old observations over
       // would keep warning about a setup that has just been fixed.
@@ -1847,6 +1883,29 @@ export default function ThePlugin(app: App): Plugin {
               .json({ message: 'The plugin was restarted or stopped while the delete waited; nothing was deleted.' })
             return
           }
+          // Refused rather than waited out with recording stopped: the copy takes as long as the database is large.
+          if (backupExport?.preparing() === true) {
+            res.status(409).json({
+              message: 'A backup is copying the track database; try again when it is done. Nothing was deleted.',
+            })
+            return
+          }
+          // Its copy holds the history being deleted. Ended while recording goes on: `resetting` admits no new
+          // export meanwhile, so none is left for the stop.
+          if (backupExport && !(await backupExport.end(EXPORT_END_WAIT_MS))) {
+            // Its copy stays the export's until removed, so no other export starts meanwhile.
+            res.status(409).json({
+              message:
+                "A backup export's copy of the track database has not been removed yet; try again later. Nothing was deleted.",
+            })
+            return
+          }
+          if (lifecycle !== asked) {
+            res
+              .status(409)
+              .json({ message: 'The plugin was restarted or stopped while the delete waited; nothing was deleted.' })
+            return
+          }
           const stopping = plugin.stop()
           const stopped = lifecycle
           await stopping
@@ -1878,6 +1937,9 @@ export default function ThePlugin(app: App): Plugin {
             }
             moved = now !== target
             if (!moved) {
+              // First, and not quietly: a copy that would not go leaves the history it holds, so nothing is deleted.
+              const stale = staleCopy(dataDir, target)
+              if (stale) rmSync(stale)
               // SQLite keeps the -wal and -shm beside the file a link points
               // to, and on Windows beside the link. They go first: refused
               // part way, the delete then leaves a database that opens, rather

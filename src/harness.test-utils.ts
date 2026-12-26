@@ -37,6 +37,8 @@ export interface TestHarness {
   emit: (context: string, position: LatLngTuple, timestamp?: number, source?: string) => void
   /** Status messages the plugin has pushed to the server dashboard. */
   statuses: string[]
+  /** PropertyValues the plugin has emitted, in order. */
+  propertyValues: { name: string; value: unknown }[]
   /**
    * Install a track with explicit timestamps, bypassing the throttled bus. This
    * bypasses the throttle, which is what makes a back-dated track testable.
@@ -176,6 +178,7 @@ export function createHarness(options: HarnessOptions = {}): TestHarness {
   let emitted = 0
   const errors: unknown[][] = []
   const statuses: string[] = []
+  const propertyValues: { name: string; value: unknown }[] = []
   let selfPosition: LatLngTuple | undefined = options.selfPosition
   let selfState: string | undefined = options.selfState
   const selfContext = options.selfContext ?? SELF_CONTEXT
@@ -188,6 +191,7 @@ export function createHarness(options: HarnessOptions = {}): TestHarness {
     debug,
     error: (...args: unknown[]) => errors.push(args),
     setPluginStatus: (msg: string) => statuses.push(msg),
+    emitPropertyValue: (name: string, value: unknown) => propertyValues.push({ name, value }),
     selfContext,
     getDataDirPath: () => {
       if (options.makesDataDir === true && !existsSync(dataDir)) mkdirSync(dataDir)
@@ -315,6 +319,7 @@ export function createHarness(options: HarnessOptions = {}): TestHarness {
     emitted: () => emitted,
     errors,
     statuses,
+    propertyValues,
     trackProvider: () => trackProvider,
     registrations: () => registrations,
     store: () => plugin.getTracks(),
