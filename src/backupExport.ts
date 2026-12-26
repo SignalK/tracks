@@ -216,6 +216,8 @@ export function backupExportOffer(
   let running: Promise<void> = Promise.resolve()
   // The copy of an export whose removal failed, which `end` tries again.
   let leftover: string | undefined
+  // A free space check that has not answered: a disk that stalls holds one check, never one per request.
+  let checkPending = false
 
   const recording = (): string => {
     const file = database()
@@ -235,6 +237,7 @@ export function backupExportOffer(
       if (path.length !== 2 || path[0] !== 'files' || path[1] !== BACKUP_FILE) throw unknownPath(path)
       const file = recording()
       if (copying) throw new Error('a backup export of tracks.db is already running')
+      if (checkPending) throw new Error('the disk has not answered the last free space check, so nothing is exported')
       signal.throwIfAborted()
       copying = true
       preparing = true
@@ -261,9 +264,12 @@ export function backupExportOffer(
           await assertRoomFor(dirname(copy), await estimate(file), freeSpace)
           return true
         })()
+        checkPending = true
+        const settled = (): void => {
+          checkPending = false
+        }
+        checked.then(settled, settled)
         if (!(await within(checked, checkWithin, false))) {
-          // Its outcome no longer matters, and nothing may be left unhandled.
-          checked.catch(() => undefined)
           throw new Error('the disk did not answer the free space check in time, so nothing is exported')
         }
         await claim(copy, file, () => {
@@ -301,11 +307,16 @@ export function backupExportOffer(
     end: async (limit = Infinity) => {
       generation++
       stream?.destroy(new Error('tracks stopped recording'))
-      const ended = (async () => {
-        await running
-        if (leftover !== undefined && (await removeCopy(leftover, warn))) leftover = undefined
-        return leftover === undefined
-      })()
+      // Tried again as an export of its own, so no new export starts at the same name meanwhile.
+      if (!copying && leftover !== undefined) {
+        const file = leftover
+        copying = true
+        running = removeCopy(file, warn).then((removed) => {
+          if (removed && leftover === file) leftover = undefined
+          copying = false
+        })
+      }
+      const ended = running.then(() => leftover === undefined)
       return limit === Infinity ? ended : within(ended, limit, false)
     },
     preparing: () => preparing,

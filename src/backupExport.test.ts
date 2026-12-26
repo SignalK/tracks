@@ -415,9 +415,10 @@ describe('backupExportOffer', () => {
     mkdirSync(join(copyIn(dir), 'x'), { recursive: true })
     await saveTo(stream, join(dir, 'restored.db'))
 
-    // Once as the export ends, once more as end() tries again.
     expect(await created.end()).toBe(false)
-    expect(warnings).toEqual(Array(2).fill(expect.stringContaining('Could not remove the backup export copy')))
+    // Once as the export ends, and once more if end() came after it and tried again.
+    expect(warnings.length).toBeGreaterThan(0)
+    for (const warning of warnings) expect(warning).toContain('Could not remove the backup export copy')
   })
 
   it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
@@ -471,6 +472,31 @@ describe('backupExportOffer', () => {
     expect(existsSync(copyIn(dir))).toBe(false)
   })
 
+  it('waits for a free space check that has not answered before it checks again', async () => {
+    let answer = (): void => undefined
+    let calls = 0
+    const created = exportFor(() => join(dir, 'tracks.db'), {
+      statfs: () => {
+        calls++
+        return calls === 1
+          ? new Promise((resolve) => {
+              answer = () => resolve({ bavail: 1e9, blocks: 1e9, bsize: 4096 })
+            })
+          : Promise.resolve({ bavail: 1e9, blocks: 1e9, bsize: 4096 })
+      },
+      checkWithin: 20,
+    })
+    new DatabaseSync(join(dir, 'tracks.db')).close()
+    await expect(created.offer.getStream(['files', 'tracks.db'], options())).rejects.toThrow('in time')
+
+    await expect(created.offer.getStream(['files', 'tracks.db'], options())).rejects.toThrow('has not answered')
+    expect(calls).toBe(1)
+    answer()
+    await new Promise((resolve) => setImmediate(resolve))
+    await saveTo(await created.offer.getStream(['files', 'tracks.db'], options()), join(dir, 'restored.db'))
+    expect(calls).toBe(2)
+  })
+
   it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
     'answers that a copy is left while it cannot be removed, and removes it once it can',
     async () => {
@@ -487,7 +513,10 @@ describe('backupExportOffer', () => {
       } finally {
         chmodSync(join(dir, 'backup-export'), 0o700)
       }
-      expect(await created.end()).toBe(true)
+      const retrying = created.end()
+      // The retry holds the copy's name, as an export does.
+      await expect(created.offer.getStream(['files', 'tracks.db'], options())).rejects.toThrow('already running')
+      expect(await retrying).toBe(true)
       expect(existsSync(copyIn(dir))).toBe(false)
     },
   )
