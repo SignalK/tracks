@@ -33,6 +33,8 @@ const HEADROOM_SHARE = 0.05
  * file and writes made meanwhile on the store's connection cannot restart it.
  */
 const ALL_PAGES = 2_147_483_647
+/** How long a delete waits for an export to remove its copy before it refuses, recording still on. */
+export const EXPORT_END_WAIT_MS = 30_000
 
 export interface ExportRequestOptions {
   signal: AbortSignal
@@ -48,7 +50,8 @@ export interface BackupExportOffer {
 export interface BackupExport {
   offer: BackupExportOffer
   /** Ends a running export, on a stop or a reset, and waits until its copy is gone; a copy admitted before it is refused. */
-  end: () => Promise<void>
+  /** With `within`, gives up waiting after that many milliseconds and answers false; the export still ends. */
+  end: (within?: number) => Promise<boolean>
   /** Whether an export is being prepared, which a stop would have to wait out: SQLite's copy of the whole database included. */
   preparing: () => boolean
 }
@@ -120,20 +123,15 @@ function databaseInside(dir: string, database: string, missing: Missing): boolea
 
 /**
  * The copy a crashed export left, to be removed before a new one or a reset: only the plain file of
- * the copy's own name, only in a real folder of the export's own, and never where the database lies.
+ * the copy's own name, only in a real folder of the export's own, and never the database itself.
  * A hard link to the database there goes too, which only drops that second name.
  */
-/** Whether the database lies in the export's own folder, a layout neither the export nor a reset takes. */
-export function databaseInCopyFolder(dataDir: string, database: string): boolean {
-  const dir = join(dataDir, COPY_DIR)
-  return lstatIfThere(dir)?.isDirectory() === true && databaseInside(dir, database, 'asWritten')
-}
-
 export function staleCopy(dataDir: string, database: string, missing: Missing = 'asWritten'): string | undefined {
   const dir = join(dataDir, COPY_DIR)
-  if (!lstatIfThere(dir)?.isDirectory() || databaseInside(dir, database, missing)) return undefined
+  if (!lstatIfThere(dir)?.isDirectory()) return undefined
   const copy = join(dir, BACKUP_FILE)
-  return lstatIfThere(copy)?.isFile() ? copy : undefined
+  if (!lstatIfThere(copy)?.isFile()) return undefined
+  return resolved(copy, missing) === resolved(database, missing) ? undefined : copy
 }
 
 // Created exclusively, in a real folder of the export's own, so nothing at the name is ever written through.
@@ -261,10 +259,20 @@ export function backupExportOffer(
 
   return {
     offer,
-    end: async () => {
+    end: async (within = Infinity) => {
       generation++
       stream?.destroy(new Error('tracks stopped recording'))
-      await running
+      const ended = running.then(() => true)
+      if (within === Infinity) return ended
+      let timer: NodeJS.Timeout | undefined
+      const late = new Promise<false>((resolve) => {
+        timer = setTimeout(() => resolve(false), within)
+      })
+      try {
+        return await Promise.race([ended, late])
+      } finally {
+        clearTimeout(timer)
+      }
     },
     preparing: () => preparing,
   }

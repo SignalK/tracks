@@ -18,7 +18,7 @@ import { DatabaseSync } from 'node:sqlite'
 import type { Readable } from 'node:stream'
 import { finished } from 'node:stream/promises'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { BACKUP_EXPORT_PROPERTY, backupExportOffer } from './backupExport.js'
+import { BACKUP_EXPORT_PROPERTY, backupExportOffer, staleCopy } from './backupExport.js'
 import type { BackupExport, BackupExportDeps, BackupExportOffer } from './backupExport.js'
 import ThePlugin from './index.js'
 import type { ContextPosition } from './index.js'
@@ -497,6 +497,25 @@ describe('backupExportOffer', () => {
       'backup stopped',
     )
     expect(existsSync(copyIn(dir))).toBe(false)
+  })
+})
+
+describe('staleCopy', () => {
+  it('is never the database itself, even through a link', () => {
+    mkdirSync(join(dir, 'backup-export'))
+    new DatabaseSync(copyIn(dir)).close()
+    linkSync(copyIn(dir), join(dir, 'second-name.db'))
+
+    expect(staleCopy(dir, copyIn(dir))).toBeUndefined()
+    expect(staleCopy(dir, join(dir, 'second-name.db'))).toBe(copyIn(dir))
+  })
+
+  it.skipIf(process.platform === 'win32')('is never the database a link leads to', () => {
+    mkdirSync(join(dir, 'backup-export'))
+    new DatabaseSync(copyIn(dir)).close()
+    symlinkSync(copyIn(dir), join(dir, 'tracks.db'))
+
+    expect(staleCopy(dir, join(dir, 'tracks.db'))).toBeUndefined()
   })
 })
 

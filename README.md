@@ -119,7 +119,7 @@ The plugin's configuration page explains each setting.
   is refused and signalk-backup keeps its last copy. Deleting the whole track database also
   ends a running export and deletes its copy. The copy is `backup-export/tracks.db` in Tracks' data folder,
   which belongs to Tracks: keep nothing of your own there, and do not let `tracks.db` link into
-  it (the export and the delete refuse then, until the database is moved out). If `backup-export` is a disk of its own, have it mounted when deleting the track database, or a copy on it stays. After going back to a version without this
+  it (the export refuses then, until the database is moved out). If `backup-export` is a disk of its own, have it mounted when deleting the track database, or a copy on it stays. After going back to a version without this
   export, a copy left by a crash can stay: it holds the history as of that export, and a later
   version removes it. To delete it by hand, first check that `backup-export` is a real folder and
   not a link, and that `tracks.db` does not link into it.

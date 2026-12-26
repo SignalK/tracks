@@ -27,7 +27,7 @@ import {
   BACKUP_EXPORT_PROPERTY,
   BACKUP_FILE,
   backupExportOffer,
-  databaseInCopyFolder,
+  EXPORT_END_WAIT_MS,
   staleCopy,
 } from './backupExport.js'
 import type { BackupExport } from './backupExport.js'
@@ -1883,14 +1883,6 @@ export default function ThePlugin(app: App): Plugin {
               .json({ message: 'The plugin was restarted or stopped while the delete waited; nothing was deleted.' })
             return
           }
-          // Old copies or hard links there could keep the history a reset reports deleted.
-          if (databaseInCopyFolder(dataDir, target)) {
-            res.status(409).json({
-              message:
-                "The track database lies in Tracks' backup-export folder, which belongs to the backup export; move it out of there first. Nothing was deleted.",
-            })
-            return
-          }
           // Refused rather than waited out with recording stopped: the copy takes as long as the database is large.
           if (backupExport?.preparing() === true) {
             res.status(409).json({
@@ -1900,7 +1892,14 @@ export default function ThePlugin(app: App): Plugin {
           }
           // Its copy holds the history being deleted. Ended while recording goes on: `resetting` admits no new
           // export meanwhile, so none is left for the stop.
-          await backupExport?.end()
+          if (backupExport && !(await backupExport.end(EXPORT_END_WAIT_MS))) {
+            // Its copy stays the export's until removed, so no other export starts meanwhile.
+            res.status(409).json({
+              message:
+                'A backup export is still removing its copy of the track database; try again later. Nothing was deleted.',
+            })
+            return
+          }
           if (lifecycle !== asked) {
             res
               .status(409)
