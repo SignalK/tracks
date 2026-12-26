@@ -1378,7 +1378,7 @@ describe('DELETE /plugins/tracks/database', () => {
     const res = await request(h.app).delete(DELETE_URL)
 
     expect(res.status).toBe(409)
-    expect(res.body.message).toMatch(/still removing its copy/)
+    expect(res.body.message).toMatch(/has not been removed yet/)
     expect(h.store()).toBeDefined()
     const kept = await request(h.app).get(`${API}/self/track`).expect(200)
     expect(kept.body.coordinates).not.toEqual([])
@@ -1389,6 +1389,31 @@ describe('DELETE /plugins/tracks/database', () => {
     await reading
     await request(h.app).delete(DELETE_URL).expect(200)
   })
+
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
+    'refuses a delete when a backup export cannot remove its copy, and keeps recording',
+    async () => {
+      const h = withTracks([SELF_CONTEXT, [60.1, 24.9]])
+      await request(h.app).get(`${API}/self/track`).expect(200)
+      const offer = h.propertyValues.find(({ name }) => name === BACKUP_EXPORT_PROPERTY)?.value as BackupExportOffer
+      const stream = await offer.getStream(['files', 'tracks.db'], { signal: new AbortController().signal })
+      const reading = finished(stream).catch((err: unknown) => err)
+      chmodSync(exportDir(h), 0o500)
+      try {
+        const res = await request(h.app).delete(DELETE_URL)
+        await reading
+
+        expect(res.status).toBe(409)
+        expect(res.body.message).toMatch(/has not been removed yet/)
+        expect(h.store()).toBeDefined()
+        await request(h.app).get(`${API}/self/track`).expect(200)
+      } finally {
+        chmodSync(exportDir(h), 0o700)
+      }
+      await request(h.app).delete(DELETE_URL).expect(200)
+      expect(readdirSync(exportDir(h))).toEqual([])
+    },
+  )
 
   it('refuses a delete while a backup export is being prepared, and keeps recording', async () => {
     const h = withTracks([SELF_CONTEXT, [60.1, 24.9]])

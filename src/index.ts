@@ -1896,7 +1896,7 @@ export default function ThePlugin(app: App): Plugin {
             // Its copy stays the export's until removed, so no other export starts meanwhile.
             res.status(409).json({
               message:
-                'A backup export is still removing its copy of the track database; try again later. Nothing was deleted.',
+                "A backup export's copy of the track database has not been removed yet; try again later. Nothing was deleted.",
             })
             return
           }

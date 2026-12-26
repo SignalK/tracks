@@ -414,9 +414,10 @@ describe('backupExportOffer', () => {
     rmSync(copyIn(dir), { force: true })
     mkdirSync(join(copyIn(dir), 'x'), { recursive: true })
     await saveTo(stream, join(dir, 'restored.db'))
-    await created.end()
 
-    expect(warnings).toEqual([expect.stringContaining('Could not remove the backup export copy')])
+    // Once as the export ends, once more as end() tries again.
+    expect(await created.end()).toBe(false)
+    expect(warnings).toEqual(Array(2).fill(expect.stringContaining('Could not remove the backup export copy')))
   })
 
   it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
@@ -457,6 +458,39 @@ describe('backupExportOffer', () => {
       db.close()
     }
   })
+
+  it('gives up an export whose free space check does not answer, with no copy made', async () => {
+    const created = exportFor(() => join(dir, 'tracks.db'), {
+      statfs: () => new Promise(() => undefined),
+      checkWithin: 20,
+    })
+    new DatabaseSync(join(dir, 'tracks.db')).close()
+
+    await expect(created.offer.getStream(['files', 'tracks.db'], options())).rejects.toThrow('in time')
+    expect(created.preparing()).toBe(false)
+    expect(existsSync(copyIn(dir))).toBe(false)
+  })
+
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
+    'answers that a copy is left while it cannot be removed, and removes it once it can',
+    async () => {
+      const file = join(dir, 'tracks.db')
+      new DatabaseSync(file).close()
+      const created = exportFor(() => file)
+      const stream = await created.offer.getStream(['files', 'tracks.db'], options())
+      const reading = finished(stream).catch((err: unknown) => err)
+      chmodSync(join(dir, 'backup-export'), 0o500)
+      try {
+        expect(await created.end()).toBe(false)
+        await reading
+        expect(existsSync(copyIn(dir))).toBe(true)
+      } finally {
+        chmodSync(join(dir, 'backup-export'), 0o700)
+      }
+      expect(await created.end()).toBe(true)
+      expect(existsSync(copyIn(dir))).toBe(false)
+    },
+  )
 
   it('ends an export that is being read and removes its copy', async () => {
     const file = join(dir, 'tracks.db')

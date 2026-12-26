@@ -50,8 +50,11 @@ export interface BackupExportOffer {
 export interface BackupExport {
   offer: BackupExportOffer
   /** Ends a running export, on a stop or a reset, and waits until its copy is gone; a copy admitted before it is refused. */
-  /** With `within`, gives up waiting after that many milliseconds and answers false; the export still ends. */
-  end: (within?: number) => Promise<boolean>
+  /**
+   * Answers whether no copy is left: false when its removal failed, or with `limit`, when that many
+   * milliseconds passed first. The export ends either way.
+   */
+  end: (limit?: number) => Promise<boolean>
   /** Whether an export is being prepared, which a stop would have to wait out: SQLite's copy of the whole database included. */
   preparing: () => boolean
 }
@@ -59,6 +62,26 @@ export interface BackupExport {
 export interface BackupExportDeps {
   statfs?: (dir: string) => Promise<{ bavail: number; blocks: number; bsize: number }>
   warn?: (msg: string) => void
+  /** Milliseconds the disk has to answer the checks before a copy is made, `SPACE_CHECK_LIMIT_MS` by default. */
+  checkWithin?: number
+}
+
+/** How long the folder and free space checks may take before an export gives up, with no copy made. */
+export const SPACE_CHECK_LIMIT_MS = 30_000
+
+// Settles with `promise`, or with `late` once `ms` have passed; what `promise` does later is left to it.
+async function within<T>(promise: Promise<T>, ms: number, late: T): Promise<T> {
+  let timer: NodeJS.Timeout | undefined
+  const timedOut = new Promise<T>((resolve) => {
+    timer = setTimeout(() => {
+      resolve(late)
+    }, ms)
+  })
+  try {
+    return await Promise.race([promise, timedOut])
+  } finally {
+    clearTimeout(timer)
+  }
 }
 
 // Absent before Node 22.16.
@@ -159,11 +182,15 @@ async function claim(copy: string, database: string, stillWanted: () => void): P
   }
 }
 
-// Not awaited by a stop; a copy left behind is reported, and the next export or a reset removes it.
-async function removeCopy(file: string, warn: (msg: string) => void): Promise<void> {
-  await rm(file, { force: true }).catch((err: unknown) => {
-    warn(`Could not remove the backup export copy ${file}: ${err instanceof Error ? err.message : String(err)}`)
-  })
+// Not awaited by a stop; a copy left behind is reported, and the next end, export or reset removes it.
+async function removeCopy(file: string, warn: (msg: string) => void): Promise<boolean> {
+  return rm(file, { force: true }).then(
+    () => true,
+    (err: unknown) => {
+      warn(`Could not remove the backup export copy ${file}: ${err instanceof Error ? err.message : String(err)}`)
+      return false
+    },
+  )
 }
 
 /**
@@ -179,7 +206,7 @@ async function removeCopy(file: string, warn: (msg: string) => void): Promise<vo
 export function backupExportOffer(
   pluginId: string,
   database: () => string | undefined,
-  { statfs: freeSpace = statfs, warn = () => undefined }: BackupExportDeps = {},
+  { statfs: freeSpace = statfs, warn = () => undefined, checkWithin = SPACE_CHECK_LIMIT_MS }: BackupExportDeps = {},
 ): BackupExport | undefined {
   if (!backup) return undefined
   let copying = false
@@ -187,6 +214,8 @@ export function backupExportOffer(
   let generation = 0
   let stream: ReadStream | undefined
   let running: Promise<void> = Promise.resolve()
+  // The copy of an export whose removal failed, which `end` tries again.
+  let leftover: string | undefined
 
   const recording = (): string => {
     const file = database()
@@ -218,7 +247,7 @@ export function backupExportOffer(
       // Only the file this request created is removed: whatever else is at the name is left alone.
       let created = false
       const done = async (): Promise<void> => {
-        if (created) await removeCopy(copy, warn)
+        if (created && !(await removeCopy(copy, warn))) leftover = copy
         stream = undefined
         copying = false
         preparing = false
@@ -227,13 +256,23 @@ export function backupExportOffer(
       try {
         // Before anything at the copy's name is removed or made.
         // Measured where the copy goes, which may be a disk of its own.
-        await mkdir(dirname(copy), { recursive: true, mode: DIR_MODE })
-        await assertRoomFor(dirname(copy), await estimate(file), freeSpace)
+        const checked = (async () => {
+          await mkdir(dirname(copy), { recursive: true, mode: DIR_MODE })
+          await assertRoomFor(dirname(copy), await estimate(file), freeSpace)
+          return true
+        })()
+        if (!(await within(checked, checkWithin, false))) {
+          // Its outcome no longer matters, and nothing may be left unhandled.
+          checked.catch(() => undefined)
+          throw new Error('the disk did not answer the free space check in time, so nothing is exported')
+        }
         await claim(copy, file, () => {
           if (generation !== started) throw new Error('tracks stopped recording')
           signal.throwIfAborted()
         })
         created = true
+        // The claim removed any copy an earlier export left.
+        leftover = undefined
         // Rechecked last, right before SQLite opens: every step above may have waited.
         if (generation !== started) throw new Error('tracks stopped recording')
         signal.throwIfAborted()
@@ -259,20 +298,15 @@ export function backupExportOffer(
 
   return {
     offer,
-    end: async (within = Infinity) => {
+    end: async (limit = Infinity) => {
       generation++
       stream?.destroy(new Error('tracks stopped recording'))
-      const ended = running.then(() => true)
-      if (within === Infinity) return ended
-      let timer: NodeJS.Timeout | undefined
-      const late = new Promise<false>((resolve) => {
-        timer = setTimeout(() => resolve(false), within)
-      })
-      try {
-        return await Promise.race([ended, late])
-      } finally {
-        clearTimeout(timer)
-      }
+      const ended = (async () => {
+        await running
+        if (leftover !== undefined && (await removeCopy(leftover, warn))) leftover = undefined
+        return leftover === undefined
+      })()
+      return limit === Infinity ? ended : within(ended, limit, false)
     },
     preparing: () => preparing,
   }
