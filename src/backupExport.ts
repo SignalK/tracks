@@ -123,10 +123,11 @@ async function assertRoomFor(
   dir: string,
   bytes: number,
   freeSpace: NonNullable<BackupExportDeps['statfs']>,
+  freedFirst: number,
 ): Promise<void> {
   const { bavail, blocks, bsize } = await freeSpace(dir)
   const headroom = Math.max(HEADROOM_BYTES, blocks * bsize * HEADROOM_SHARE)
-  const short = bytes + headroom - bavail * bsize
+  const short = bytes + headroom - bavail * bsize - freedFirst
   if (short > 0) {
     throw new Error(
       `not enough free disk space beside tracks.db for the export copy: ${Math.ceil(short / 1_048_576)} MB more are needed`,
@@ -163,6 +164,18 @@ type Missing = 'asWritten' | 'refuse'
 function databaseInside(dir: string, database: string, missing: Missing): boolean {
   const rel = relative(resolved(dir, missing), resolved(database, missing))
   return rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel))
+}
+
+// The space the claim frees by removing a crash leftover, so a leftover filling the disk does not block every export.
+// Only an estimate: the claim checks the leftover again before it removes it. A hard link frees nothing.
+function leftoverBytes(dataDir: string, database: string): number {
+  try {
+    const stale = staleCopy(dataDir, database)
+    const stats = stale === undefined ? undefined : lstatIfThere(stale)
+    return stats?.nlink === 1 ? stats.size : 0
+  } catch {
+    return 0
+  }
 }
 
 /**
@@ -302,7 +315,12 @@ export function backupExportOffer(
         checkPending = true
         try {
           await mkdir(dirname(copy), { recursive: true, mode: DIR_MODE })
-          await assertRoomFor(dirname(copy), await estimate(file), freeSpace)
+          await assertRoomFor(
+            dirname(copy),
+            await estimate(file),
+            freeSpace,
+            leftoverBytes(dirname(dirname(copy)), file),
+          )
           // Nothing more on the disk for an export that no longer waits for this.
           stillCurrent()
           await claim(copy, file, stillWanted)

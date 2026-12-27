@@ -254,6 +254,32 @@ describe('backupExportOffer', () => {
     expect(readFileSync(join(dir, 'restored.db')).subarray(0, 15).toString()).toBe('SQLite format 3')
   })
 
+  it('counts a crash leftover it will remove as free space', async () => {
+    const file = join(dir, 'tracks.db')
+    new DatabaseSync(file).close()
+    mkdirSync(join(dir, 'backup-export'))
+    writeFileSync(copyIn(dir), Buffer.alloc(1_048_576))
+    // 512 MB of headroom, short by less than the leftover's size.
+    const almostFull = { bavail: 131_072 - 100, blocks: 1e6, bsize: 4096 }
+    const offer = offerFor(() => file, { statfs: () => Promise.resolve(almostFull) })
+
+    await saveTo(await offer.getStream(['files', 'tracks.db'], options()), join(dir, 'restored.db'))
+    expect(readFileSync(join(dir, 'restored.db')).subarray(0, 15).toString()).toBe('SQLite format 3')
+  })
+
+  it('does not count a leftover with a second name, as removing it frees nothing', async () => {
+    const file = join(dir, 'tracks.db')
+    new DatabaseSync(file).close()
+    mkdirSync(join(dir, 'backup-export'))
+    writeFileSync(join(dir, 'big'), Buffer.alloc(1_048_576))
+    linkSync(join(dir, 'big'), copyIn(dir))
+    const almostFull = { bavail: 131_072 - 100, blocks: 1e6, bsize: 4096 }
+    const offer = offerFor(() => file, { statfs: () => Promise.resolve(almostFull) })
+
+    await expect(offer.getStream(['files', 'tracks.db'], options())).rejects.toThrow('not enough free disk space')
+    expect(statSync(copyIn(dir)).size).toBe(1_048_576)
+  })
+
   it.skipIf(process.platform === 'win32')('keeps the copy from other users while it is read', async () => {
     const file = join(dir, 'tracks.db')
     new DatabaseSync(file).close()

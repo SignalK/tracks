@@ -114,7 +114,7 @@ The plugin's configuration page explains each setting.
   its write-ahead log (`tracks.db-wal`). The plugin offers signalk-backup a complete copy of the
   file instead, made while recording goes on: turn on the export of other plugins' data in
   signalk-backup's database export settings. It needs Node 22.16 or newer. The copy is made
-  beside `tracks.db` before signalk-backup reads it, so that disk needs room for it as well as
+  in Tracks' data folder before signalk-backup reads it, so that disk needs room for it as well as
   the backup's own: an export that would leave less than 512 MB, or 5 % of the disk, free there
   is refused and signalk-backup keeps its last copy. Deleting the whole track database also
   ends a running export and deletes its copy. The copy is `backup-export/tracks.db` in Tracks'
@@ -122,11 +122,12 @@ The plugin's configuration page explains each setting.
   outside it, never linked into it (the export refuses then, until the database is moved out). If
   `backup-export` is a disk of its own, have it mounted whenever signalk-backup may export and
   when deleting the track database, or a copy can stay hidden on whichever disk was not there. A
-  copy left by a crash, or by going back to a version without this export, stays until the next
-  export or a delete of the whole track database removes it; starting Tracks does not. It holds
-  the history as of that export. To delete it by hand, first check that `backup-export` is a real
-  folder and not a link, and that `tracks.db` does not link into it, on both disks if it is a
-  disk of its own.
+  copy left by a crash, or by going back to a version without this export, stays until an export
+  that passes its free space check, which counts the space the leftover frees, or a delete of the
+  whole track database by a version with this export removes it; starting Tracks does not. It
+  holds the history as of that export. To delete it by hand, first check that `backup-export` is
+  a real folder and not a link, and that `tracks.db` does not link into it, on both disks if it is
+  a disk of its own.
 - **The file does not shrink by itself.** The space of dropped or deleted positions is reused for
   new ones.
 - **Pausing and the finer recording at anchor need `navigation.state`**, from
