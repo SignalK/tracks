@@ -18,7 +18,7 @@ import { DatabaseSync } from 'node:sqlite'
 import type { Readable } from 'node:stream'
 import { finished } from 'node:stream/promises'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { BACKUP_EXPORT_PROPERTY, backupExportOffer, isExportCopy, staleCopy } from './backupExport.js'
+import { BACKUP_EXPORT_PROPERTY, backupExportOffer, staleCopy } from './backupExport.js'
 import type { BackupExport, BackupExportDeps, BackupExportOffer } from './backupExport.js'
 import ThePlugin from './index.js'
 import type { ContextPosition } from './index.js'
@@ -518,12 +518,13 @@ describe('backupExportOffer', () => {
       const reading = finished(stream).catch((err: unknown) => err)
       chmodSync(join(dir, 'backup-export'), 0o500)
       try {
-        expect(await created.end()).toBe(true)
+        await created.end()
         await reading
       } finally {
         chmodSync(join(dir, 'backup-export'), 0o700)
       }
-      expect(await created.end()).toBe(true)
+      // Still there: only an export's or a delete's checks remove it.
+      await created.end()
       expect(existsSync(copyIn(dir))).toBe(true)
 
       await saveTo(await created.offer.getStream(['files', 'tracks.db'], options()), join(dir, 'restored.db'))
@@ -531,6 +532,23 @@ describe('backupExportOffer', () => {
       expect(existsSync(copyIn(dir))).toBe(false)
     },
   )
+
+  it.skipIf(process.platform === 'win32')('never removes its copy once tracks.db leads to it', async () => {
+    const file = join(dir, 'tracks.db')
+    new DatabaseSync(file).close()
+    const warnings: string[] = []
+    const created = exportFor(() => file, { warn: (m) => warnings.push(m) })
+    const stream = await created.offer.getStream(['files', 'tracks.db'], options())
+    const reading = finished(stream).catch((err: unknown) => err)
+    // As a restart onto the copy through a link would leave it.
+    rmSync(file)
+    symlinkSync(copyIn(dir), file)
+
+    await created.end()
+    await reading
+    expect(existsSync(copyIn(dir))).toBe(true)
+    expect(warnings).toEqual([expect.stringContaining('tracks.db leads to it now')])
+  })
 
   it('ends an export that is being read and removes its copy', async () => {
     const file = join(dir, 'tracks.db')
@@ -571,44 +589,6 @@ describe('backupExportOffer', () => {
       'backup stopped',
     )
     expect(existsSync(copyIn(dir))).toBe(false)
-  })
-})
-
-describe.skipIf(process.platform === 'win32')('isExportCopy', () => {
-  const db = () => join(dir, 'tracks.db')
-
-  it('is not a plain database', () => {
-    new DatabaseSync(db()).close()
-    expect(isExportCopy(dir, db())).toBe(false)
-  })
-
-  it('is a link to the copy, there or not, through other links too', () => {
-    symlinkSync('backup-export/tracks.db', join(dir, 'hop'))
-    symlinkSync('hop', db())
-    expect(isExportCopy(dir, db())).toBe(true)
-    mkdirSync(join(dir, 'backup-export'))
-    expect(isExportCopy(dir, db())).toBe(true)
-    new DatabaseSync(copyIn(dir)).close()
-    expect(isExportCopy(dir, db())).toBe(true)
-  })
-
-  it('is not a database the copy name links to, nor another file in the folder', () => {
-    new DatabaseSync(db()).close()
-    mkdirSync(join(dir, 'backup-export'))
-    symlinkSync(db(), copyIn(dir))
-    expect(isExportCopy(dir, db())).toBe(false)
-
-    const other = join(dir, 'backup-export', 'mine.db')
-    new DatabaseSync(other).close()
-    rmSync(db())
-    symlinkSync(other, db())
-    expect(isExportCopy(dir, db())).toBe(false)
-  })
-
-  it('refuses links that go round in a circle', () => {
-    symlinkSync('loop', db())
-    symlinkSync('tracks.db', join(dir, 'loop'))
-    expect(() => isExportCopy(dir, db())).toThrow('too many links')
   })
 })
 

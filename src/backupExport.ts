@@ -1,8 +1,8 @@
-import { createReadStream, lstatSync, readlinkSync, realpathSync } from 'node:fs'
+import { createReadStream, lstatSync, realpathSync, rmSync } from 'node:fs'
 import type { Stats } from 'node:fs'
 import type { ReadStream } from 'node:fs'
 import { chmod, mkdir, open, realpath, rm, stat, statfs } from 'node:fs/promises'
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import type { Readable } from 'node:stream'
 import * as sqlite from 'node:sqlite'
 
@@ -52,8 +52,8 @@ export interface BackupExport {
   /** Ends a running export, on a stop or a reset, and waits until its copy is gone; a copy admitted before it is refused. */
   /**
    * Answers whether the export has let go of its copy's name: false with `limit`, when that many
-   * milliseconds passed first. The export ends either way. A copy it could not remove is left to the
-   * next export's or delete's checks, which never take the database for it.
+   * milliseconds passed first. The export ends either way. A copy it could not remove goes to the next
+   * export's or delete's checks, which never take the database for it.
    */
   end: (limit?: number) => Promise<boolean>
   /** Whether an export is being prepared, which a stop would have to wait out: SQLite's copy of the whole database included. */
@@ -165,38 +165,6 @@ function databaseInside(dir: string, database: string, missing: Missing): boolea
   return rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel))
 }
 
-// As many links as Linux follows before it gives up with ELOOP.
-const MAX_LINKS = 40
-
-// A folder's path with every link followed, as far as the folders along it exist.
-function canonicalDir(dir: string): string {
-  try {
-    return realpathSync.native(dir)
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code !== 'ENOENT' || dirname(dir) === dir) throw err
-    return join(canonicalDir(dirname(dir)), basename(dir))
-  }
-}
-
-// The file SQLite opens or creates for `path`: links followed, a missing last one included.
-function opensAt(path: string): string {
-  let at = resolve(path)
-  for (let hops = 0; lstatIfThere(at)?.isSymbolicLink() === true; hops++) {
-    if (hops === MAX_LINKS) throw new Error(`${path} leads through too many links`)
-    at = resolve(dirname(at), readlinkSync(at))
-  }
-  return join(canonicalDir(dirname(at)), basename(at))
-}
-
-/**
- * Whether opening the database would open or create the export's own copy, which that export removes
- * when it ends: Tracks never records there. The copy's name is taken as it is, never followed, since
- * an export never writes through a link there.
- */
-export function isExportCopy(dataDir: string, database: string): boolean {
-  return opensAt(database) === join(canonicalDir(join(dataDir, COPY_DIR)), BACKUP_FILE)
-}
-
 /**
  * The copy a crashed export left, to be removed before a new one or a reset: only the plain file of
  * the copy's own name, only in a real folder of the export's own, and never the database itself.
@@ -235,11 +203,21 @@ async function claim(copy: string, database: string, stillWanted: () => void): P
   }
 }
 
-// Not awaited by a stop; a copy left behind is reported, and the next export or a delete removes it.
-async function removeCopy(file: string, warn: (msg: string) => void): Promise<void> {
-  await rm(file, { force: true }).catch((err: unknown) => {
-    warn(`Could not remove the backup export copy ${file}: ${err instanceof Error ? err.message : String(err)}`)
-  })
+/**
+ * Removes the copy an export made, unless the database now leads to it: a restart may have opened it
+ * through a link since. Checked and removed in one step, as a restart runs on this thread too. A copy
+ * left is reported, and the next export or a delete removes it once it is not the database.
+ */
+function removeCopy(copy: string, database: string, warn: (msg: string) => void): void {
+  try {
+    if (lstatIfThere(copy) === undefined) return
+    if (resolved(copy, 'refuse') === resolved(database, 'asWritten')) {
+      throw new Error('tracks.db leads to it now')
+    }
+    rmSync(copy, { force: true })
+  } catch (err) {
+    warn(`Could not remove the backup export copy ${copy}: ${err instanceof Error ? err.message : String(err)}`)
+  }
 }
 
 /**
@@ -296,8 +274,8 @@ export function backupExportOffer(
       })
       // Only the file this request created is removed: whatever else is at the name is left alone.
       let created = false
-      const done = async (): Promise<void> => {
-        if (created) await removeCopy(copy, warn)
+      const done = (): void => {
+        if (created) removeCopy(copy, file, warn)
         stream = undefined
         copying = false
         preparing = false
@@ -340,13 +318,13 @@ export function backupExportOffer(
           } else {
             // Nothing at the name yet, and nothing will be: the slot goes now, the pending check is only waited out.
             prepared.catch(() => undefined)
-            await done()
+            done()
           }
           signal.throwIfAborted()
           throw new Error('the disk did not answer in time, so nothing is exported')
         }
       } catch (err) {
-        if (!abandoned) await done()
+        if (!abandoned) done()
         throw err
       }
       try {
@@ -363,11 +341,11 @@ export function backupExportOffer(
         signal.throwIfAborted()
         if (generation !== started) throw new Error('tracks stopped recording')
       } catch (err) {
-        await done()
+        done()
         throw err
       }
       stream = createReadStream(copy, { signal })
-      stream.once('close', () => void done())
+      stream.once('close', done)
       preparing = false
       return stream
     },

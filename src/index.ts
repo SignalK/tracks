@@ -27,9 +27,7 @@ import {
   BACKUP_EXPORT_PROPERTY,
   BACKUP_FILE,
   backupExportOffer,
-  COPY_DIR,
   EXPORT_END_WAIT_MS,
-  isExportCopy,
   staleCopy,
 } from './backupExport.js'
 import type { BackupExport } from './backupExport.js'
@@ -824,18 +822,6 @@ export default function ThePlugin(app: App): Plugin {
       // Guarded because opening a database touches the filesystem: a read-only
       // or full data directory throws here, and an uncaught throw out of
       // start() takes down more than this plugin.
-      try {
-        if (isExportCopy(dataDir, join(dataDir, 'tracks.db'))) {
-          throw new Error(
-            `tracks.db leads to ${join(COPY_DIR, BACKUP_FILE)}, the backup export's own copy, which an export removes. Move or rename that file first, and point tracks.db at it`,
-          )
-        }
-      } catch (err) {
-        const message = `Not recording tracks: ${errorDetail(err)}`
-        app.error(message)
-        app.setPluginStatus?.(message)
-        return
-      }
       let starting: AsyncTrackStore
       try {
         starting = new AsyncTrackStore(
@@ -1918,6 +1904,19 @@ export default function ThePlugin(app: App): Plugin {
             res
               .status(409)
               .json({ message: 'The plugin was restarted or stopped while the delete waited; nothing was deleted.' })
+            return
+          }
+          // A copy an export left holds the history too. Removed while recording goes on, so one that will
+          // not go refuses the delete without stopping it; never the database, which it is checked against.
+          try {
+            const stale = staleCopy(dataDir, target)
+            if (stale) rmSync(stale)
+          } catch (err) {
+            app.error(`Not deleting the track database: ${errorDetail(err)}`)
+            res.status(409).json({
+              message:
+                "A backup export's copy of the track database could not be removed; check Tracks' backup-export folder. Nothing was deleted.",
+            })
             return
           }
           const stopping = plugin.stop()

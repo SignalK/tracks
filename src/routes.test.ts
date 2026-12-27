@@ -42,9 +42,21 @@ const following = vi.hoisted(() => ({
   before: undefined as (() => Promise<unknown>) | undefined,
   /** Run once, before the next disk space check, so a test can act while an export is being prepared. */
   beforeStatfs: undefined as (() => Promise<unknown>) | undefined,
-  /** Run once, before the next asynchronous `rm`, as when an export removes its copy. */
-  beforeRm: undefined as (() => Promise<unknown> | undefined) | undefined,
+  /** Run once, before the next asynchronous `open`, as when an export creates its copy. */
+  beforeOpen: undefined as (() => Promise<unknown>) | undefined,
+  /** Run before each `rmSync` of a path in the export folder, as when an export removes its copy. */
+  onCopyRemoved: undefined as (() => void) | undefined,
 }))
+vi.mock('node:fs', async (importOriginal) => {
+  const fs = await importOriginal<typeof import('node:fs')>()
+  return {
+    ...fs,
+    rmSync: (...args: Parameters<typeof fs.rmSync>) => {
+      if (String(args[0]).includes('backup-export')) following.onCopyRemoved?.()
+      fs.rmSync(...args)
+    },
+  }
+})
 vi.mock('./backupExport.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('./backupExport.js')>()),
   // Short, so a test can see a delete give up on an export that does not end.
@@ -60,11 +72,11 @@ vi.mock('node:fs/promises', async (importOriginal) => {
       await before?.()
       return fs.realpath(...args)
     },
-    rm: async (...args: Parameters<typeof fs.rm>) => {
-      const before = following.beforeRm
-      following.beforeRm = undefined
+    open: async (...args: Parameters<typeof fs.open>) => {
+      const before = following.beforeOpen
+      following.beforeOpen = undefined
       await before?.()
-      return fs.rm(...args)
+      return fs.open(...args)
     },
     statfs: async (...args: Parameters<typeof fs.statfs>) => {
       const before = following.beforeStatfs
@@ -82,7 +94,8 @@ const heldCloses: (() => void)[] = []
 afterEach(async () => {
   following.before = undefined
   following.beforeStatfs = undefined
-  following.beforeRm = undefined
+  following.beforeOpen = undefined
+  following.onCopyRemoved = undefined
   for (const release of heldCloses.splice(0)) release()
   await harness?.stop()
   harness = undefined
@@ -1350,9 +1363,8 @@ describe('DELETE /plugins/tracks/database', () => {
     const stream = await offer.getStream(['files', 'tracks.db'], { signal: new AbortController().signal })
     const reading = finished(stream).catch((err: unknown) => err)
     let recordingWhenRemoved: boolean | undefined
-    following.beforeRm = () => {
-      recordingWhenRemoved = h.store() !== undefined
-      return undefined
+    following.onCopyRemoved = () => {
+      recordingWhenRemoved ??= h.store() !== undefined
     }
 
     await request(h.app).delete(DELETE_URL).expect(200)
@@ -1362,19 +1374,26 @@ describe('DELETE /plugins/tracks/database', () => {
     expect(existsSync(join(exportDir(h), 'tracks.db'))).toBe(false)
   })
 
-  it('refuses a delete when a backup export does not remove its copy in time, and keeps recording', async () => {
+  it('refuses a delete while a given-up export still claims its copy, and keeps recording', async () => {
     const h = withTracks([SELF_CONTEXT, [60.1, 24.9]])
     await request(h.app).get(`${API}/self/track`).expect(200)
     const offer = h.propertyValues.find(({ name }) => name === BACKUP_EXPORT_PROPERTY)?.value as BackupExportOffer
-    const stream = await offer.getStream(['files', 'tracks.db'], { signal: new AbortController().signal })
-    const reading = finished(stream).catch((err: unknown) => err)
     let release = (): void => undefined
-    following.beforeRm = () =>
-      new Promise<void>((resolve) => {
-        release = resolve
-        heldCloses.push(resolve)
-      })
+    const held = new Promise<void>((reached) => {
+      following.beforeOpen = () =>
+        new Promise<void>((resolve) => {
+          release = resolve
+          heldCloses.push(resolve)
+          reached()
+        })
+    })
+    const cancel = new AbortController()
+    const reading = offer.getStream(['files', 'tracks.db'], { signal: cancel.signal }).catch((err: unknown) => err)
+    await held
+    cancel.abort()
+    await reading
 
+    // The claim may still create the copy, so the delete waits for it, up to its limit.
     const res = await request(h.app).delete(DELETE_URL)
 
     expect(res.status).toBe(409)
@@ -1391,7 +1410,7 @@ describe('DELETE /plugins/tracks/database', () => {
   })
 
   it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
-    'deletes nothing when a backup export cannot remove its copy, and records again',
+    'refuses a delete when a backup export cannot remove its copy, and keeps recording',
     async () => {
       const h = withTracks([SELF_CONTEXT, [60.1, 24.9]])
       await request(h.app).get(`${API}/self/track`).expect(200)
@@ -1403,7 +1422,8 @@ describe('DELETE /plugins/tracks/database', () => {
         const res = await request(h.app).delete(DELETE_URL)
         await reading
 
-        expect(res.status).toBe(500)
+        expect(res.status).toBe(409)
+        expect(res.body.message).toMatch(/could not be removed/)
         expect(h.store()).toBeDefined()
         await request(h.app).get(`${API}/self/track`).expect(200)
       } finally {
@@ -1512,81 +1532,6 @@ describe('DELETE /plugins/tracks/database', () => {
   })
 
   it.skipIf(process.platform === 'win32')(
-    "never records to the export's own copy, which an export removes",
-    async () => {
-      const h = withTracks([SELF_CONTEXT, [60.1, 24.9]])
-      await h.stop()
-      mkdirSync(exportDir(h))
-      renameSync(join(h.dataDir, 'tracks.db'), join(exportDir(h), 'tracks.db'))
-      symlinkSync(join(exportDir(h), 'tracks.db'), join(h.dataDir, 'tracks.db'))
-      await h.restart()
-
-      expect(h.store()).toBeUndefined()
-      expect(h.statuses.at(-1)).toMatch(/backup export's own copy/)
-      expect(existsSync(join(exportDir(h), 'tracks.db'))).toBe(true)
-    },
-  )
-
-  it.skipIf(process.platform === 'win32')(
-    "never creates the database at the export's copy through a link to it that leads nowhere yet",
-    async () => {
-      const h = withTracks([SELF_CONTEXT, [60.1, 24.9]])
-      await h.stop()
-      renameSync(join(h.dataDir, 'tracks.db'), join(h.dataDir, 'kept.db'))
-      symlinkSync(join(exportDir(h), 'tracks.db'), join(h.dataDir, 'tracks.db'))
-      await h.restart()
-
-      expect(h.store()).toBeUndefined()
-      expect(h.statuses.at(-1)).toMatch(/point tracks.db at it/)
-      expect(existsSync(join(exportDir(h), 'tracks.db'))).toBe(false)
-    },
-  )
-
-  it.skipIf(process.platform === 'win32')('records when the copy name links to the database', async () => {
-    const h = withTracks([SELF_CONTEXT, [60.1, 24.9]])
-    await h.stop()
-    mkdirSync(exportDir(h))
-    symlinkSync(join(h.dataDir, 'tracks.db'), join(exportDir(h), 'tracks.db'))
-    await h.restart()
-
-    expect(h.store()).toBeDefined()
-    await request(h.app).get(`${API}/self/track`).expect(200)
-  })
-
-  it.skipIf(process.platform === 'win32')(
-    'creates nothing at the copy for an export whose claim waited across a restart onto it',
-    async () => {
-      const h = withTracks([SELF_CONTEXT, [60.1, 24.9]])
-      await request(h.app).get(`${API}/self/track`).expect(200)
-      const offer = h.propertyValues.find(({ name }) => name === BACKUP_EXPORT_PROPERTY)?.value as BackupExportOffer
-      let release = (): void => undefined
-      const held = new Promise<void>((resolve) => {
-        following.beforeStatfs = () =>
-          new Promise<void>((resume) => {
-            release = resume
-            heldCloses.push(resume)
-            resolve()
-          })
-      })
-      const exporting = offer.getStream(['files', 'tracks.db'], { signal: new AbortController().signal })
-      const outcome = exporting.then(
-        () => 'exported',
-        (err: unknown) => (err instanceof Error ? err.message : String(err)),
-      )
-      await held
-      await h.stop()
-      renameSync(join(h.dataDir, 'tracks.db'), join(h.dataDir, 'kept.db'))
-      symlinkSync(join(exportDir(h), 'tracks.db'), join(h.dataDir, 'tracks.db'))
-      await h.restart()
-      release()
-
-      expect(await outcome).toMatch(/stopped recording/)
-      expect(h.store()).toBeUndefined()
-      expect(existsSync(join(exportDir(h), 'tracks.db'))).toBe(false)
-    },
-  )
-
-  it.skipIf(process.platform === 'win32')(
     'deletes a database in the export folder, keeping the link and the folder',
     async () => {
       const h = withTracks([SELF_CONTEXT, [60.1, 24.9]])
@@ -1641,9 +1586,10 @@ describe('DELETE /plugins/tracks/database', () => {
       mkdirSync(exportDir(h))
       chmodSync(exportDir(h), 0o000)
       try {
-        const res = await request(h.app).delete(DELETE_URL).expect(500)
+        const res = await request(h.app).delete(DELETE_URL).expect(409)
 
-        expect(res.body.message).toBe('Could not delete the track database')
+        expect(res.body.message).toMatch(/could not be removed/)
+        expect(h.store()).toBeDefined()
         await request(h.app).get(`${API}/self/track`).expect(200)
       } finally {
         chmodSync(exportDir(h), 0o700)
