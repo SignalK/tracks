@@ -1906,6 +1906,19 @@ export default function ThePlugin(app: App): Plugin {
               .json({ message: 'The plugin was restarted or stopped while the delete waited; nothing was deleted.' })
             return
           }
+          // The waits above let the link change: a delete never acts on a database it did not check.
+          let still: string | undefined
+          try {
+            still = followLinks(file)
+          } catch (err) {
+            app.error(`Not deleting the track database, which can no longer be reached: ${errorDetail(err)}`)
+          }
+          if (still !== target) {
+            res.status(409).json({
+              message: 'The link to the track database changed while the delete waited; nothing was deleted.',
+            })
+            return
+          }
           // A copy an export left holds the history too. Removed while recording goes on, so one that will
           // not go refuses the delete without stopping it; never the database, which it is checked against.
           try {

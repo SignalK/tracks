@@ -1374,6 +1374,31 @@ describe('DELETE /plugins/tracks/database', () => {
     expect(existsSync(join(exportDir(h), 'tracks.db'))).toBe(false)
   })
 
+  it.skipIf(process.platform === 'win32')(
+    'deletes nothing when the link changes while the delete waits for an export',
+    async () => {
+      const h = withTracks([SELF_CONTEXT, [60.1, 24.9]])
+      await request(h.app).get(`${API}/self/track`).expect(200)
+      const offer = h.propertyValues.find(({ name }) => name === BACKUP_EXPORT_PROPERTY)?.value as BackupExportOffer
+      const stream = await offer.getStream(['files', 'tracks.db'], { signal: new AbortController().signal })
+      const reading = finished(stream).catch((err: unknown) => err)
+      const kept = join(h.dataDir, 'kept.db')
+      following.onCopyRemoved = () => {
+        following.onCopyRemoved = undefined
+        renameSync(join(h.dataDir, 'tracks.db'), kept)
+        symlinkSync(kept, join(h.dataDir, 'tracks.db'))
+      }
+
+      const res = await request(h.app).delete(DELETE_URL)
+      await reading
+
+      expect(res.status).toBe(409)
+      expect(res.body.message).toMatch(/link to the track database changed/)
+      expect(existsSync(kept)).toBe(true)
+      expect(h.store()).toBeDefined()
+    },
+  )
+
   it('refuses a delete while a given-up export still claims its copy, and keeps recording', async () => {
     const h = withTracks([SELF_CONTEXT, [60.1, 24.9]])
     await request(h.app).get(`${API}/self/track`).expect(200)

@@ -6,6 +6,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  renameSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -532,6 +533,54 @@ describe('backupExportOffer', () => {
       expect(existsSync(copyIn(dir))).toBe(false)
     },
   )
+
+  it.skipIf(process.platform === 'win32')(
+    'never removes a leftover that tracks.db came to lead to while the export waited',
+    async () => {
+      const file = join(dir, 'tracks.db')
+      new DatabaseSync(file).close()
+      mkdirSync(join(dir, 'backup-export'))
+      let answer = (): void => undefined
+      let asked = (): void => undefined
+      const reached = new Promise<void>((resolve) => {
+        asked = resolve
+      })
+      const created = exportFor(() => file, {
+        statfs: () => {
+          asked()
+          return new Promise((resolve) => {
+            answer = () => {
+              resolve({ bavail: 1e9, blocks: 1e9, bsize: 4096 })
+            }
+          })
+        },
+      })
+      const exporting = created.offer.getStream(['files', 'tracks.db'], options())
+      await reached
+      // As a restart onto a leftover copy through a link would leave it.
+      renameSync(file, copyIn(dir))
+      symlinkSync(copyIn(dir), file)
+      answer()
+
+      await expect(exporting).rejects.toThrow('belongs to the backup export')
+      expect(existsSync(copyIn(dir))).toBe(true)
+    },
+  )
+
+  it('keeps its copy when the database cannot be found where it is recorded', async () => {
+    const file = join(dir, 'tracks.db')
+    new DatabaseSync(file).close()
+    const warnings: string[] = []
+    const created = exportFor(() => file, { warn: (m) => warnings.push(m) })
+    const stream = await created.offer.getStream(['files', 'tracks.db'], options())
+    const reading = finished(stream).catch((err: unknown) => err)
+    rmSync(file)
+
+    await created.end()
+    await reading
+    expect(existsSync(copyIn(dir))).toBe(true)
+    expect(warnings).toEqual([expect.stringContaining('ENOENT')])
+  })
 
   it.skipIf(process.platform === 'win32')('never removes its copy once tracks.db leads to it', async () => {
     const file = join(dir, 'tracks.db')

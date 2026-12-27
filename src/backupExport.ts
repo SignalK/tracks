@@ -1,7 +1,7 @@
 import { createReadStream, lstatSync, realpathSync, rmSync } from 'node:fs'
 import type { Stats } from 'node:fs'
 import type { ReadStream } from 'node:fs'
-import { chmod, mkdir, open, realpath, rm, stat, statfs } from 'node:fs/promises'
+import { chmod, mkdir, open, realpath, stat, statfs } from 'node:fs/promises'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import type { Readable } from 'node:stream'
 import * as sqlite from 'node:sqlite'
@@ -191,9 +191,10 @@ async function claim(copy: string, database: string, stillWanted: () => void): P
   }
   await chmod(dir, DIR_MODE)
   const stale = staleCopy(dirname(dir), database, 'refuse')
-  // Not even a leftover goes for an export that was stopped or cancelled meanwhile.
+  // Not even a leftover goes for an export that was stopped or cancelled meanwhile. Removed in the same
+  // step as the check that it is not the database, as a restart runs on this thread too.
   stillWanted()
-  if (stale) await rm(stale)
+  if (stale) rmSync(stale)
   try {
     await (await open(copy, 'wx', COPY_MODE)).close()
   } catch (err) {
@@ -211,7 +212,8 @@ async function claim(copy: string, database: string, stillWanted: () => void): P
 function removeCopy(copy: string, database: string, warn: (msg: string) => void): void {
   try {
     if (lstatIfThere(copy) === undefined) return
-    if (resolved(copy, 'refuse') === resolved(database, 'asWritten')) {
+    // A database that cannot be found where it is recorded keeps the copy: it might be what was opened.
+    if (resolved(copy, 'refuse') === resolved(database, 'refuse')) {
       throw new Error('tracks.db leads to it now')
     }
     rmSync(copy, { force: true })
@@ -237,7 +239,7 @@ export function backupExportOffer(
 ): BackupExport | undefined {
   if (!backup) return undefined
   let copying = false
-  // A free space check that has not answered: a disk that stalls holds one check, never one per request.
+  // A preparation on the disk that has not settled: a disk that stalls holds one, never one per request.
   let checkPending = false
   let preparing = false
   let generation = 0
@@ -262,7 +264,7 @@ export function backupExportOffer(
       if (path.length !== 2 || path[0] !== 'files' || path[1] !== BACKUP_FILE) throw unknownPath(path)
       const file = recording()
       if (copying) throw new Error('a backup export of tracks.db is already running')
-      if (checkPending) throw new Error('the disk has not answered the last free space check, so nothing is exported')
+      if (checkPending) throw new Error('the disk has not answered the last export, so nothing is exported')
       signal.throwIfAborted()
       copying = true
       preparing = true
@@ -301,13 +303,13 @@ export function backupExportOffer(
         try {
           await mkdir(dirname(copy), { recursive: true, mode: DIR_MODE })
           await assertRoomFor(dirname(copy), await estimate(file), freeSpace)
+          // Nothing more on the disk for an export that no longer waits for this.
+          stillCurrent()
+          await claim(copy, file, stillWanted)
+          created = true
         } finally {
           checkPending = false
         }
-        // Nothing more on the disk for an export that no longer waits for this.
-        stillCurrent()
-        await claim(copy, file, stillWanted)
-        created = true
       })()
       try {
         if (!(await settlesFirst(prepared, checkWithin, signal))) {
