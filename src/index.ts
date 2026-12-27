@@ -1921,9 +1921,18 @@ export default function ThePlugin(app: App): Plugin {
           }
           // A copy an export left holds the history too. Removed while recording goes on, so one that will
           // not go refuses the delete without stopping it; never the database, which it is checked against.
+          // Removed before the stop, so a delete that is then refused must not say that nothing went.
+          let copyRemoved = false
+          const notDeleted = (reason: string): string =>
+            copyRemoved
+              ? `${reason}; the track database was not deleted, but a backup export's leftover copy of it was.`
+              : `${reason}; nothing was deleted.`
           try {
             const stale = staleCopy(dataDir, target)
-            if (stale) rmSync(stale)
+            if (stale) {
+              rmSync(stale)
+              copyRemoved = true
+            }
           } catch (err) {
             app.error(`Not deleting the track database: ${errorDetail(err)}`)
             res.status(409).json({
@@ -1939,9 +1948,7 @@ export default function ThePlugin(app: App): Plugin {
             // The server's restart or stop wins: removing the file under a
             // store it opened, or starting a plugin it stopped, would leave
             // two instances or one it does not know about.
-            res
-              .status(409)
-              .json({ message: 'The plugin was restarted or stopped while the delete waited; nothing was deleted.' })
+            res.status(409).json({ message: notDeleted('The plugin was restarted or stopped while the delete waited') })
             return
           }
           let restarted: number
@@ -1986,8 +1993,7 @@ export default function ThePlugin(app: App): Plugin {
           }
           if (moved) {
             res.status(409).json({
-              message:
-                'The track database changed or could no longer be reached while the delete waited; nothing was deleted.',
+              message: notDeleted('The track database changed or could no longer be reached while the delete waited'),
             })
             return
           }

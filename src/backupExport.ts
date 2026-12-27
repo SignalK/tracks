@@ -171,7 +171,7 @@ const ALLOCATION_UNIT = 512
 
 // The space the claim frees by removing a crash leftover, so a leftover filling the disk does not block every export.
 // Only an estimate: the claim checks the leftover again before it removes it. A hard link frees nothing, and a
-// sparse file only the blocks it holds, which a system that does not report them is taken to free none of.
+// sparse file only the blocks it holds; a file system that reports none is taken to free nothing.
 function leftoverBytes(dataDir: string, database: string): number {
   try {
     const stale = staleCopy(dataDir, database)

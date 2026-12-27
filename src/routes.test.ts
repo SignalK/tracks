@@ -1931,6 +1931,29 @@ describe('DELETE /plugins/tracks/database', () => {
     expect(kept.body.coordinates).toEqual([[[24.9, 60.1]]])
   })
 
+  it('says that a leftover export copy went when a restart wins over the delete', async () => {
+    const h = withTracks([SELF_CONTEXT, [60.1, 24.9]])
+    mkdirSync(exportDir(h), { recursive: true })
+    writeFileSync(join(exportDir(h), 'tracks.db'), 'left by a crash')
+    const gate = holdClose()
+    const answer = request(h.app)
+      .delete(DELETE_URL)
+      .then((res) => res)
+    await gate.waiting()
+    const restarted = h.stop().then(() => h.restart())
+    gate.release()
+    await restarted
+
+    const res = await answer
+    expect(res.status).toBe(409)
+    expect(res.body.message).toBe(
+      "The plugin was restarted or stopped while the delete waited; the track database was not deleted, but a backup export's leftover copy of it was.",
+    )
+    expect(existsSync(join(exportDir(h), 'tracks.db'))).toBe(false)
+    const kept = await request(h.app).get(`${API}/self/track`).expect(200)
+    expect(kept.body.coordinates).toEqual([[[24.9, 60.1]]])
+  })
+
   it('deletes nothing, and starts nothing, when the server stops the plugin while the delete waits', async () => {
     const h = withTracks([SELF_CONTEXT, [60.1, 24.9]])
     const gate = holdClose()
