@@ -471,7 +471,7 @@ describe('backupExportOffer', () => {
     expect(existsSync(copyIn(dir))).toBe(false)
   })
 
-  it('stops waiting for its free space check when cancelled, keeping the name until the check answers', async () => {
+  it('lets go at once when cancelled during its free space check, and checks again once that answers', async () => {
     let answer = (): void => undefined
     let asked = (): void => undefined
     const reached = new Promise<void>((resolve) => {
@@ -499,9 +499,10 @@ describe('backupExportOffer', () => {
 
     await expect(first).rejects.toThrow()
     expect(created.preparing()).toBe(false)
-    await expect(created.offer.getStream(['files', 'tracks.db'], options())).rejects.toThrow('already running')
+    expect(await created.end(0)).toBe(true)
+    await expect(created.offer.getStream(['files', 'tracks.db'], options())).rejects.toThrow('has not answered')
     answer()
-    expect(await created.end()).toBe(true)
+    await new Promise((resolve) => setImmediate(resolve))
     expect(existsSync(copyIn(dir))).toBe(false)
     await saveTo(await created.offer.getStream(['files', 'tracks.db'], options()), join(dir, 'restored.db'))
     expect(calls).toBe(2)

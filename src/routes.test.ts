@@ -1414,7 +1414,7 @@ describe('DELETE /plugins/tracks/database', () => {
     },
   )
 
-  it('refuses a delete while a cancelled export still waits for the disk, and keeps recording', async () => {
+  it('deletes while a cancelled export still waits for the disk', async () => {
     const h = withTracks([SELF_CONTEXT, [60.1, 24.9]])
     await request(h.app).get(`${API}/self/track`).expect(200)
     const offer = h.propertyValues.find(({ name }) => name === BACKUP_EXPORT_PROPERTY)?.value as BackupExportOffer
@@ -1433,15 +1433,9 @@ describe('DELETE /plugins/tracks/database', () => {
     cancel.abort()
     await expect(exporting).rejects.toThrow()
 
-    // The check may still go on to touch the copy's name, so the delete waits for it, up to its limit.
-    const res = await request(h.app).delete(DELETE_URL)
-
-    expect(res.status).toBe(409)
-    expect(res.body.message).toMatch(/has not been removed yet/)
-    expect(h.store()).toBeDefined()
-    release()
-    // Within the delete's wait once the check has answered.
+    // The check never reached the copy's name, so nothing is waited for.
     await request(h.app).delete(DELETE_URL).expect(200)
+    release()
   })
 
   it('refuses a delete while a backup export is being prepared, and keeps recording', async () => {
@@ -1518,12 +1512,28 @@ describe('DELETE /plugins/tracks/database', () => {
   })
 
   it.skipIf(process.platform === 'win32')(
+    "never records to the export's own copy, which an export removes",
+    async () => {
+      const h = withTracks([SELF_CONTEXT, [60.1, 24.9]])
+      await h.stop()
+      mkdirSync(exportDir(h))
+      renameSync(join(h.dataDir, 'tracks.db'), join(exportDir(h), 'tracks.db'))
+      symlinkSync(join(exportDir(h), 'tracks.db'), join(h.dataDir, 'tracks.db'))
+      await h.restart()
+
+      expect(h.store()).toBeUndefined()
+      expect(h.statuses.at(-1)).toMatch(/backup export's own copy/)
+      expect(existsSync(join(exportDir(h), 'tracks.db'))).toBe(true)
+    },
+  )
+
+  it.skipIf(process.platform === 'win32')(
     'deletes a database in the export folder, keeping the link and the folder',
     async () => {
       const h = withTracks([SELF_CONTEXT, [60.1, 24.9]])
       await h.stop()
       mkdirSync(exportDir(h))
-      const live = join(exportDir(h), 'tracks.db')
+      const live = join(exportDir(h), 'mine.db')
       renameSync(join(h.dataDir, 'tracks.db'), live)
       for (const suffix of ['-wal', '-shm']) {
         const side = join(h.dataDir, `tracks.db${suffix}`)

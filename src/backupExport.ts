@@ -166,6 +166,22 @@ function databaseInside(dir: string, database: string, missing: Missing): boolea
 }
 
 /**
+ * Whether the database is the export's own copy, through links or not. Tracks never records to it: an
+ * export removes that file when it ends, and a store that opened it could lose its history that way.
+ */
+export function isExportCopy(dataDir: string, database: string): boolean {
+  const target = resolved(database, 'asWritten')
+  let copy: string
+  try {
+    copy = resolved(join(dataDir, COPY_DIR, BACKUP_FILE), 'asWritten')
+  } catch {
+    // A database that resolved could not have been reached through a path that cannot be followed.
+    return false
+  }
+  return copy === target
+}
+
+/**
  * The copy a crashed export left, to be removed before a new one or a reset: only the plain file of
  * the copy's own name, only in a real folder of the export's own, and never the database itself.
  * A hard link to the database there goes too, which only drops that second name.
@@ -227,6 +243,8 @@ export function backupExportOffer(
 ): BackupExport | undefined {
   if (!backup) return undefined
   let copying = false
+  // A free space check that has not answered: a disk that stalls holds one check, never one per request.
+  let checkPending = false
   let preparing = false
   let generation = 0
   let stream: ReadStream | undefined
@@ -250,6 +268,7 @@ export function backupExportOffer(
       if (path.length !== 2 || path[0] !== 'files' || path[1] !== BACKUP_FILE) throw unknownPath(path)
       const file = recording()
       if (copying) throw new Error('a backup export of tracks.db is already running')
+      if (checkPending) throw new Error('the disk has not answered the last free space check, so nothing is exported')
       signal.throwIfAborted()
       copying = true
       preparing = true
@@ -270,24 +289,43 @@ export function backupExportOffer(
       }
       // Set once the export stopped waiting for its preparation, which then does nothing more at the name.
       let abandoned = false
-      const stillWanted = (): void => {
+      // Set once the claim may remove or create a file at the name: from then on the name stays held until it settles.
+      let committed = false
+      const stillCurrent = (): void => {
         if (abandoned) throw new Error('the backup export gave up waiting for the disk')
         if (generation !== started) throw new Error('tracks stopped recording')
         signal.throwIfAborted()
       }
+      const stillWanted = (): void => {
+        stillCurrent()
+        committed = true
+      }
       // Before anything at the copy's name is removed or made, measured where the copy goes, which may be a disk of
-      // its own. It keeps the copy's name until it has settled, even after the export stopped waiting for it.
+      // its own.
       const prepared = (async () => {
-        await mkdir(dirname(copy), { recursive: true, mode: DIR_MODE })
-        await assertRoomFor(dirname(copy), await estimate(file), freeSpace)
+        checkPending = true
+        try {
+          await mkdir(dirname(copy), { recursive: true, mode: DIR_MODE })
+          await assertRoomFor(dirname(copy), await estimate(file), freeSpace)
+        } finally {
+          checkPending = false
+        }
+        // Nothing more on the disk for an export that no longer waits for this.
+        stillCurrent()
         await claim(copy, file, stillWanted)
         created = true
       })()
       try {
         if (!(await settlesFirst(prepared, checkWithin, signal))) {
           abandoned = true
-          preparing = false
-          prepared.then(done, done)
+          if (committed) {
+            preparing = false
+            prepared.then(done, done)
+          } else {
+            // Nothing at the name yet, and nothing will be: the slot goes now, the pending check is only waited out.
+            prepared.catch(() => undefined)
+            await done()
+          }
           signal.throwIfAborted()
           throw new Error('the disk did not answer in time, so nothing is exported')
         }

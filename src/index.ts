@@ -27,7 +27,9 @@ import {
   BACKUP_EXPORT_PROPERTY,
   BACKUP_FILE,
   backupExportOffer,
+  COPY_DIR,
   EXPORT_END_WAIT_MS,
+  isExportCopy,
   staleCopy,
 } from './backupExport.js'
 import type { BackupExport } from './backupExport.js'
@@ -822,6 +824,18 @@ export default function ThePlugin(app: App): Plugin {
       // Guarded because opening a database touches the filesystem: a read-only
       // or full data directory throws here, and an uncaught throw out of
       // start() takes down more than this plugin.
+      try {
+        if (isExportCopy(dataDir, join(dataDir, 'tracks.db'))) {
+          throw new Error(
+            `tracks.db leads to ${join(COPY_DIR, BACKUP_FILE)}, the backup export's own copy, which an export removes. Move or rename that file first`,
+          )
+        }
+      } catch (err) {
+        const message = `Not recording tracks: ${errorDetail(err)}`
+        app.error(message)
+        app.setPluginStatus?.(message)
+        return
+      }
       let starting: AsyncTrackStore
       try {
         starting = new AsyncTrackStore(
