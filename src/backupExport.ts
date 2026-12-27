@@ -166,13 +166,18 @@ function databaseInside(dir: string, database: string, missing: Missing): boolea
   return rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel))
 }
 
+// `blocks` in Stats counts 512-byte units whatever the file system's block size.
+const ALLOCATION_UNIT = 512
+
 // The space the claim frees by removing a crash leftover, so a leftover filling the disk does not block every export.
-// Only an estimate: the claim checks the leftover again before it removes it. A hard link frees nothing.
+// Only an estimate: the claim checks the leftover again before it removes it. A hard link frees nothing, and a
+// sparse file only the blocks it holds, which a system that does not report them is taken to free none of.
 function leftoverBytes(dataDir: string, database: string): number {
   try {
     const stale = staleCopy(dataDir, database)
     const stats = stale === undefined ? undefined : lstatIfThere(stale)
-    return stats?.nlink === 1 ? stats.size : 0
+    if (stats?.nlink !== 1 || !(stats.blocks > 0)) return 0
+    return Math.min(stats.size, stats.blocks * ALLOCATION_UNIT)
   } catch {
     return 0
   }

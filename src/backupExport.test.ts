@@ -10,6 +10,7 @@ import {
   rmSync,
   statSync,
   symlinkSync,
+  truncateSync,
   writeFileSync,
 } from 'node:fs'
 import { once } from 'node:events'
@@ -265,6 +266,20 @@ describe('backupExportOffer', () => {
 
     await saveTo(await offer.getStream(['files', 'tracks.db'], options()), join(dir, 'restored.db'))
     expect(readFileSync(join(dir, 'restored.db')).subarray(0, 15).toString()).toBe('SQLite format 3')
+  })
+
+  it('counts only the space a sparse leftover holds', async ({ skip }) => {
+    const file = join(dir, 'tracks.db')
+    new DatabaseSync(file).close()
+    mkdirSync(join(dir, 'backup-export'))
+    writeFileSync(copyIn(dir), '')
+    truncateSync(copyIn(dir), 1_048_576)
+    if (statSync(copyIn(dir)).blocks * 512 >= 1_048_576) skip('this file system does not keep sparse files')
+    const almostFull = { bavail: 131_072 - 100, blocks: 1e6, bsize: 4096 }
+    const offer = offerFor(() => file, { statfs: () => Promise.resolve(almostFull) })
+
+    await expect(offer.getStream(['files', 'tracks.db'], options())).rejects.toThrow('not enough free disk space')
+    expect(statSync(copyIn(dir)).size).toBe(1_048_576)
   })
 
   it('does not count a leftover with a second name, as removing it frees nothing', async () => {
