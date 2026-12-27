@@ -18,7 +18,7 @@ import { DatabaseSync } from 'node:sqlite'
 import type { Readable } from 'node:stream'
 import { finished } from 'node:stream/promises'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { BACKUP_EXPORT_PROPERTY, backupExportOffer, staleCopy } from './backupExport.js'
+import { BACKUP_EXPORT_PROPERTY, backupExportOffer, isExportCopy, staleCopy } from './backupExport.js'
 import type { BackupExport, BackupExportDeps, BackupExportOffer } from './backupExport.js'
 import ThePlugin from './index.js'
 import type { ContextPosition } from './index.js'
@@ -571,6 +571,44 @@ describe('backupExportOffer', () => {
       'backup stopped',
     )
     expect(existsSync(copyIn(dir))).toBe(false)
+  })
+})
+
+describe.skipIf(process.platform === 'win32')('isExportCopy', () => {
+  const db = () => join(dir, 'tracks.db')
+
+  it('is not a plain database', () => {
+    new DatabaseSync(db()).close()
+    expect(isExportCopy(dir, db())).toBe(false)
+  })
+
+  it('is a link to the copy, there or not, through other links too', () => {
+    symlinkSync('backup-export/tracks.db', join(dir, 'hop'))
+    symlinkSync('hop', db())
+    expect(isExportCopy(dir, db())).toBe(true)
+    mkdirSync(join(dir, 'backup-export'))
+    expect(isExportCopy(dir, db())).toBe(true)
+    new DatabaseSync(copyIn(dir)).close()
+    expect(isExportCopy(dir, db())).toBe(true)
+  })
+
+  it('is not a database the copy name links to, nor another file in the folder', () => {
+    new DatabaseSync(db()).close()
+    mkdirSync(join(dir, 'backup-export'))
+    symlinkSync(db(), copyIn(dir))
+    expect(isExportCopy(dir, db())).toBe(false)
+
+    const other = join(dir, 'backup-export', 'mine.db')
+    new DatabaseSync(other).close()
+    rmSync(db())
+    symlinkSync(other, db())
+    expect(isExportCopy(dir, db())).toBe(false)
+  })
+
+  it('refuses links that go round in a circle', () => {
+    symlinkSync('loop', db())
+    symlinkSync('tracks.db', join(dir, 'loop'))
+    expect(() => isExportCopy(dir, db())).toThrow('too many links')
   })
 })
 

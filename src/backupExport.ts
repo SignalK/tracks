@@ -1,8 +1,8 @@
-import { createReadStream, lstatSync, realpathSync } from 'node:fs'
+import { createReadStream, lstatSync, readlinkSync, realpathSync } from 'node:fs'
 import type { Stats } from 'node:fs'
 import type { ReadStream } from 'node:fs'
 import { chmod, mkdir, open, realpath, rm, stat, statfs } from 'node:fs/promises'
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import type { Readable } from 'node:stream'
 import * as sqlite from 'node:sqlite'
 
@@ -165,20 +165,36 @@ function databaseInside(dir: string, database: string, missing: Missing): boolea
   return rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel))
 }
 
+// As many links as Linux follows before it gives up with ELOOP.
+const MAX_LINKS = 40
+
+// A folder's path with every link followed, as far as the folders along it exist.
+function canonicalDir(dir: string): string {
+  try {
+    return realpathSync.native(dir)
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT' || dirname(dir) === dir) throw err
+    return join(canonicalDir(dirname(dir)), basename(dir))
+  }
+}
+
+// The file SQLite opens or creates for `path`: links followed, a missing last one included.
+function opensAt(path: string): string {
+  let at = resolve(path)
+  for (let hops = 0; lstatIfThere(at)?.isSymbolicLink() === true; hops++) {
+    if (hops === MAX_LINKS) throw new Error(`${path} leads through too many links`)
+    at = resolve(dirname(at), readlinkSync(at))
+  }
+  return join(canonicalDir(dirname(at)), basename(at))
+}
+
 /**
- * Whether the database is the export's own copy, through links or not. Tracks never records to it: an
- * export removes that file when it ends, and a store that opened it could lose its history that way.
+ * Whether opening the database would open or create the export's own copy, which that export removes
+ * when it ends: Tracks never records there. The copy's name is taken as it is, never followed, since
+ * an export never writes through a link there.
  */
 export function isExportCopy(dataDir: string, database: string): boolean {
-  const target = resolved(database, 'asWritten')
-  let copy: string
-  try {
-    copy = resolved(join(dataDir, COPY_DIR, BACKUP_FILE), 'asWritten')
-  } catch {
-    // A database that resolved could not have been reached through a path that cannot be followed.
-    return false
-  }
-  return copy === target
+  return opensAt(database) === join(canonicalDir(join(dataDir, COPY_DIR)), BACKUP_FILE)
 }
 
 /**

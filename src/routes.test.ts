@@ -1528,6 +1528,65 @@ describe('DELETE /plugins/tracks/database', () => {
   )
 
   it.skipIf(process.platform === 'win32')(
+    "never creates the database at the export's copy through a link to it that leads nowhere yet",
+    async () => {
+      const h = withTracks([SELF_CONTEXT, [60.1, 24.9]])
+      await h.stop()
+      renameSync(join(h.dataDir, 'tracks.db'), join(h.dataDir, 'kept.db'))
+      symlinkSync(join(exportDir(h), 'tracks.db'), join(h.dataDir, 'tracks.db'))
+      await h.restart()
+
+      expect(h.store()).toBeUndefined()
+      expect(h.statuses.at(-1)).toMatch(/point tracks.db at it/)
+      expect(existsSync(join(exportDir(h), 'tracks.db'))).toBe(false)
+    },
+  )
+
+  it.skipIf(process.platform === 'win32')('records when the copy name links to the database', async () => {
+    const h = withTracks([SELF_CONTEXT, [60.1, 24.9]])
+    await h.stop()
+    mkdirSync(exportDir(h))
+    symlinkSync(join(h.dataDir, 'tracks.db'), join(exportDir(h), 'tracks.db'))
+    await h.restart()
+
+    expect(h.store()).toBeDefined()
+    await request(h.app).get(`${API}/self/track`).expect(200)
+  })
+
+  it.skipIf(process.platform === 'win32')(
+    'creates nothing at the copy for an export whose claim waited across a restart onto it',
+    async () => {
+      const h = withTracks([SELF_CONTEXT, [60.1, 24.9]])
+      await request(h.app).get(`${API}/self/track`).expect(200)
+      const offer = h.propertyValues.find(({ name }) => name === BACKUP_EXPORT_PROPERTY)?.value as BackupExportOffer
+      let release = (): void => undefined
+      const held = new Promise<void>((resolve) => {
+        following.beforeStatfs = () =>
+          new Promise<void>((resume) => {
+            release = resume
+            heldCloses.push(resume)
+            resolve()
+          })
+      })
+      const exporting = offer.getStream(['files', 'tracks.db'], { signal: new AbortController().signal })
+      const outcome = exporting.then(
+        () => 'exported',
+        (err: unknown) => (err instanceof Error ? err.message : String(err)),
+      )
+      await held
+      await h.stop()
+      renameSync(join(h.dataDir, 'tracks.db'), join(h.dataDir, 'kept.db'))
+      symlinkSync(join(exportDir(h), 'tracks.db'), join(h.dataDir, 'tracks.db'))
+      await h.restart()
+      release()
+
+      expect(await outcome).toMatch(/stopped recording/)
+      expect(h.store()).toBeUndefined()
+      expect(existsSync(join(exportDir(h), 'tracks.db'))).toBe(false)
+    },
+  )
+
+  it.skipIf(process.platform === 'win32')(
     'deletes a database in the export folder, keeping the link and the folder',
     async () => {
       const h = withTracks([SELF_CONTEXT, [60.1, 24.9]])

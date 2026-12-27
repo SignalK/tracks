@@ -827,7 +827,7 @@ export default function ThePlugin(app: App): Plugin {
       try {
         if (isExportCopy(dataDir, join(dataDir, 'tracks.db'))) {
           throw new Error(
-            `tracks.db leads to ${join(COPY_DIR, BACKUP_FILE)}, the backup export's own copy, which an export removes. Move or rename that file first`,
+            `tracks.db leads to ${join(COPY_DIR, BACKUP_FILE)}, the backup export's own copy, which an export removes. Move or rename that file first, and point tracks.db at it`,
           )
         }
       } catch (err) {
