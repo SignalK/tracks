@@ -472,30 +472,63 @@ describe('backupExportOffer', () => {
     expect(existsSync(copyIn(dir))).toBe(false)
   })
 
-  it('waits for a free space check that has not answered before it checks again', async () => {
+  it('stops waiting for its free space check when cancelled, keeping the name until the check answers', async () => {
     let answer = (): void => undefined
+    let asked = (): void => undefined
+    const reached = new Promise<void>((resolve) => {
+      asked = resolve
+    })
     let calls = 0
     const created = exportFor(() => join(dir, 'tracks.db'), {
       statfs: () => {
         calls++
-        return calls === 1
-          ? new Promise((resolve) => {
-              answer = () => resolve({ bavail: 1e9, blocks: 1e9, bsize: 4096 })
-            })
-          : Promise.resolve({ bavail: 1e9, blocks: 1e9, bsize: 4096 })
+        if (calls > 1) return Promise.resolve({ bavail: 1e9, blocks: 1e9, bsize: 4096 })
+        asked()
+        return new Promise((resolve) => {
+          answer = () => {
+            resolve({ bavail: 1e9, blocks: 1e9, bsize: 4096 })
+          }
+        })
       },
-      checkWithin: 20,
+      checkWithin: 600_000,
     })
     new DatabaseSync(join(dir, 'tracks.db')).close()
-    await expect(created.offer.getStream(['files', 'tracks.db'], options())).rejects.toThrow('in time')
+    const cancel = new AbortController()
+    const first = created.offer.getStream(['files', 'tracks.db'], { signal: cancel.signal })
+    await reached
+    cancel.abort()
 
-    await expect(created.offer.getStream(['files', 'tracks.db'], options())).rejects.toThrow('has not answered')
-    expect(calls).toBe(1)
+    await expect(first).rejects.toThrow()
+    expect(created.preparing()).toBe(false)
+    await expect(created.offer.getStream(['files', 'tracks.db'], options())).rejects.toThrow('already running')
     answer()
-    await new Promise((resolve) => setImmediate(resolve))
+    expect(await created.end()).toBe(true)
+    expect(existsSync(copyIn(dir))).toBe(false)
     await saveTo(await created.offer.getStream(['files', 'tracks.db'], options()), join(dir, 'restored.db'))
     expect(calls).toBe(2)
   })
+
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
+    'leaves a copy it could not remove alone once a store opened',
+    async () => {
+      const file = join(dir, 'tracks.db')
+      new DatabaseSync(file).close()
+      const created = exportFor(() => file)
+      const stream = await created.offer.getStream(['files', 'tracks.db'], options())
+      const reading = finished(stream).catch((err: unknown) => err)
+      chmodSync(join(dir, 'backup-export'), 0o500)
+      try {
+        expect(await created.end()).toBe(false)
+        await reading
+      } finally {
+        chmodSync(join(dir, 'backup-export'), 0o700)
+      }
+      created.storeOpened()
+
+      expect(await created.end()).toBe(true)
+      expect(existsSync(copyIn(dir))).toBe(true)
+    },
+  )
 
   it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
     'answers that a copy is left while it cannot be removed, and removes it once it can',

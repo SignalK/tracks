@@ -57,17 +57,42 @@ export interface BackupExport {
   end: (limit?: number) => Promise<boolean>
   /** Whether an export is being prepared, which a stop would have to wait out: SQLite's copy of the whole database included. */
   preparing: () => boolean
+  /**
+   * A store opened, which may be on any file now: a copy left by an earlier export is no longer retried by `end`,
+   * only removed by an export's or a reset's checks that it is not the database.
+   */
+  storeOpened: () => void
 }
 
 export interface BackupExportDeps {
   statfs?: (dir: string) => Promise<{ bavail: number; blocks: number; bsize: number }>
   warn?: (msg: string) => void
-  /** Milliseconds the disk has to answer the checks before a copy is made, `SPACE_CHECK_LIMIT_MS` by default. */
+  /** Milliseconds the disk has to answer the checks and the claim before the copy, `SPACE_CHECK_LIMIT_MS` by default. */
   checkWithin?: number
 }
 
-/** How long the folder and free space checks may take before an export gives up, with no copy made. */
+/** How long the folder and free space checks and the claim of the copy's name may take before an export gives up. */
 export const SPACE_CHECK_LIMIT_MS = 30_000
+
+// Whether `work` settled, rethrowing its failure, before `ms` passed or `signal` aborted.
+async function settlesFirst(work: Promise<void>, ms: number, signal: AbortSignal): Promise<boolean> {
+  let timer: NodeJS.Timeout | undefined
+  let onAbort = (): void => undefined
+  const gaveUp = new Promise<false>((resolve) => {
+    onAbort = () => {
+      resolve(false)
+    }
+    timer = setTimeout(onAbort, ms)
+    signal.addEventListener('abort', onAbort, { once: true })
+    if (signal.aborted) onAbort()
+  })
+  try {
+    return await Promise.race([work.then(() => true), gaveUp])
+  } finally {
+    clearTimeout(timer)
+    signal.removeEventListener('abort', onAbort)
+  }
+}
 
 // Settles with `promise`, or with `late` once `ms` have passed; what `promise` does later is left to it.
 async function within<T>(promise: Promise<T>, ms: number, late: T): Promise<T> {
@@ -216,8 +241,8 @@ export function backupExportOffer(
   let running: Promise<void> = Promise.resolve()
   // The copy of an export whose removal failed, which `end` tries again.
   let leftover: string | undefined
-  // A free space check that has not answered: a disk that stalls holds one check, never one per request.
-  let checkPending = false
+  // Stores opened so far: a copy is retried only while no store has opened since its export began.
+  let stores = 0
 
   const recording = (): string => {
     const file = database()
@@ -237,11 +262,11 @@ export function backupExportOffer(
       if (path.length !== 2 || path[0] !== 'files' || path[1] !== BACKUP_FILE) throw unknownPath(path)
       const file = recording()
       if (copying) throw new Error('a backup export of tracks.db is already running')
-      if (checkPending) throw new Error('the disk has not answered the last free space check, so nothing is exported')
       signal.throwIfAborted()
       copying = true
       preparing = true
       const started = generation
+      const storesAtStart = stores
       const copy = copyPath(dirname(file))
       let release = (): void => undefined
       running = new Promise((resolve) => {
@@ -250,35 +275,42 @@ export function backupExportOffer(
       // Only the file this request created is removed: whatever else is at the name is left alone.
       let created = false
       const done = async (): Promise<void> => {
-        if (created && !(await removeCopy(copy, warn))) leftover = copy
+        if (created && !(await removeCopy(copy, warn)) && stores === storesAtStart) leftover = copy
         stream = undefined
         copying = false
         preparing = false
         release()
       }
-      try {
-        // Before anything at the copy's name is removed or made.
-        // Measured where the copy goes, which may be a disk of its own.
-        const checked = (async () => {
-          await mkdir(dirname(copy), { recursive: true, mode: DIR_MODE })
-          await assertRoomFor(dirname(copy), await estimate(file), freeSpace)
-          return true
-        })()
-        checkPending = true
-        const settled = (): void => {
-          checkPending = false
-        }
-        checked.then(settled, settled)
-        if (!(await within(checked, checkWithin, false))) {
-          throw new Error('the disk did not answer the free space check in time, so nothing is exported')
-        }
-        await claim(copy, file, () => {
-          if (generation !== started) throw new Error('tracks stopped recording')
-          signal.throwIfAborted()
-        })
+      // Set once the export stopped waiting for its preparation, which then does nothing more at the name.
+      let abandoned = false
+      const stillWanted = (): void => {
+        if (abandoned) throw new Error('the backup export gave up waiting for the disk')
+        if (generation !== started) throw new Error('tracks stopped recording')
+        signal.throwIfAborted()
+      }
+      // Before anything at the copy's name is removed or made, measured where the copy goes, which may be a disk of
+      // its own. It keeps the copy's name until it has settled, even after the export stopped waiting for it.
+      const prepared = (async () => {
+        await mkdir(dirname(copy), { recursive: true, mode: DIR_MODE })
+        await assertRoomFor(dirname(copy), await estimate(file), freeSpace)
+        await claim(copy, file, stillWanted)
         created = true
         // The claim removed any copy an earlier export left.
         leftover = undefined
+      })()
+      try {
+        if (!(await settlesFirst(prepared, checkWithin, signal))) {
+          abandoned = true
+          preparing = false
+          prepared.then(done, done)
+          signal.throwIfAborted()
+          throw new Error('the disk did not answer in time, so nothing is exported')
+        }
+      } catch (err) {
+        if (!abandoned) await done()
+        throw err
+      }
+      try {
         // Rechecked last, right before SQLite opens: every step above may have waited.
         if (generation !== started) throw new Error('tracks stopped recording')
         signal.throwIfAborted()
@@ -304,6 +336,10 @@ export function backupExportOffer(
 
   return {
     offer,
+    storeOpened: () => {
+      stores++
+      leftover = undefined
+    },
     end: async (limit = Infinity) => {
       generation++
       stream?.destroy(new Error('tracks stopped recording'))

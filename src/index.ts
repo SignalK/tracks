@@ -857,7 +857,9 @@ export default function ThePlugin(app: App): Plugin {
         // Until then the worker may still be setting the file up.
         void starting.ready.then(
           () => {
-            if (tracks === starting) readyStore = starting
+            if (tracks !== starting) return
+            readyStore = starting
+            backupExport?.storeOpened()
           },
           () => {},
         )
