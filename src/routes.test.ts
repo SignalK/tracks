@@ -1379,6 +1379,8 @@ describe('DELETE /plugins/tracks/database', () => {
     async () => {
       const h = withTracks([SELF_CONTEXT, [60.1, 24.9]])
       await request(h.app).get(`${API}/self/track`).expect(200)
+      const recording = h.store()
+      expect(recording).toBeDefined()
       const offer = h.propertyValues.find(({ name }) => name === BACKUP_EXPORT_PROPERTY)?.value as BackupExportOffer
       const stream = await offer.getStream(['files', 'tracks.db'], { signal: new AbortController().signal })
       const reading = finished(stream).catch((err: unknown) => err)
@@ -1395,13 +1397,15 @@ describe('DELETE /plugins/tracks/database', () => {
       expect(res.status).toBe(409)
       expect(res.body.message).toMatch(/link to the track database changed/)
       expect(existsSync(kept)).toBe(true)
-      expect(h.store()).toBeDefined()
+      expect(h.store()).toBe(recording)
     },
   )
 
   it('refuses a delete while a given-up export still claims its copy, and keeps recording', async () => {
     const h = withTracks([SELF_CONTEXT, [60.1, 24.9]])
     await request(h.app).get(`${API}/self/track`).expect(200)
+    const recording = h.store()
+    expect(recording).toBeDefined()
     const offer = h.propertyValues.find(({ name }) => name === BACKUP_EXPORT_PROPERTY)?.value as BackupExportOffer
     let release = (): void => undefined
     const held = new Promise<void>((reached) => {
@@ -1423,7 +1427,7 @@ describe('DELETE /plugins/tracks/database', () => {
 
     expect(res.status).toBe(409)
     expect(res.body.message).toMatch(/has not been removed yet/)
-    expect(h.store()).toBeDefined()
+    expect(h.store()).toBe(recording)
     const kept = await request(h.app).get(`${API}/self/track`).expect(200)
     expect(kept.body.coordinates).not.toEqual([])
     await expect(offer.getStream(['files', 'tracks.db'], { signal: new AbortController().signal })).rejects.toThrow(
@@ -1439,6 +1443,8 @@ describe('DELETE /plugins/tracks/database', () => {
     async () => {
       const h = withTracks([SELF_CONTEXT, [60.1, 24.9]])
       await request(h.app).get(`${API}/self/track`).expect(200)
+      const recording = h.store()
+      expect(recording).toBeDefined()
       const offer = h.propertyValues.find(({ name }) => name === BACKUP_EXPORT_PROPERTY)?.value as BackupExportOffer
       const stream = await offer.getStream(['files', 'tracks.db'], { signal: new AbortController().signal })
       const reading = finished(stream).catch((err: unknown) => err)
@@ -1449,7 +1455,7 @@ describe('DELETE /plugins/tracks/database', () => {
 
         expect(res.status).toBe(409)
         expect(res.body.message).toMatch(/could not be removed/)
-        expect(h.store()).toBeDefined()
+        expect(h.store()).toBe(recording)
         await request(h.app).get(`${API}/self/track`).expect(200)
       } finally {
         chmodSync(exportDir(h), 0o700)
@@ -1608,13 +1614,15 @@ describe('DELETE /plugins/tracks/database', () => {
     'deletes nothing when it cannot tell whether a copy is there',
     async () => {
       const h = withTracks([SELF_CONTEXT, [60.1, 24.9]])
+      const recording = h.store()
+      expect(recording).toBeDefined()
       mkdirSync(exportDir(h))
       chmodSync(exportDir(h), 0o000)
       try {
         const res = await request(h.app).delete(DELETE_URL).expect(409)
 
         expect(res.body.message).toMatch(/could not be removed/)
-        expect(h.store()).toBeDefined()
+        expect(h.store()).toBe(recording)
         await request(h.app).get(`${API}/self/track`).expect(200)
       } finally {
         chmodSync(exportDir(h), 0o700)
