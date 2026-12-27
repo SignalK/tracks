@@ -857,9 +857,7 @@ export default function ThePlugin(app: App): Plugin {
         // Until then the worker may still be setting the file up.
         void starting.ready.then(
           () => {
-            if (tracks !== starting) return
-            readyStore = starting
-            backupExport?.storeOpened()
+            if (tracks === starting) readyStore = starting
           },
           () => {},
         )
@@ -1895,7 +1893,7 @@ export default function ThePlugin(app: App): Plugin {
           // Its copy holds the history being deleted. Ended while recording goes on: `resetting` admits no new
           // export meanwhile, so none is left for the stop.
           if (backupExport && !(await backupExport.end(EXPORT_END_WAIT_MS))) {
-            // Its copy stays the export's until removed, so no other export starts meanwhile.
+            // Its copy stays the export's until its work there has settled, so no other export starts meanwhile.
             res.status(409).json({
               message:
                 "A backup export's copy of the track database has not been removed yet; try again later. Nothing was deleted.",

@@ -1391,7 +1391,7 @@ describe('DELETE /plugins/tracks/database', () => {
   })
 
   it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
-    'refuses a delete when a backup export cannot remove its copy, and keeps recording',
+    'deletes nothing when a backup export cannot remove its copy, and records again',
     async () => {
       const h = withTracks([SELF_CONTEXT, [60.1, 24.9]])
       await request(h.app).get(`${API}/self/track`).expect(200)
@@ -1403,8 +1403,7 @@ describe('DELETE /plugins/tracks/database', () => {
         const res = await request(h.app).delete(DELETE_URL)
         await reading
 
-        expect(res.status).toBe(409)
-        expect(res.body.message).toMatch(/has not been removed yet/)
+        expect(res.status).toBe(500)
         expect(h.store()).toBeDefined()
         await request(h.app).get(`${API}/self/track`).expect(200)
       } finally {
@@ -1414,6 +1413,36 @@ describe('DELETE /plugins/tracks/database', () => {
       expect(readdirSync(exportDir(h))).toEqual([])
     },
   )
+
+  it('refuses a delete while a cancelled export still waits for the disk, and keeps recording', async () => {
+    const h = withTracks([SELF_CONTEXT, [60.1, 24.9]])
+    await request(h.app).get(`${API}/self/track`).expect(200)
+    const offer = h.propertyValues.find(({ name }) => name === BACKUP_EXPORT_PROPERTY)?.value as BackupExportOffer
+    let release = (): void => undefined
+    const held = new Promise<void>((resolve) => {
+      following.beforeStatfs = () =>
+        new Promise<void>((resume) => {
+          release = resume
+          heldCloses.push(resume)
+          resolve()
+        })
+    })
+    const cancel = new AbortController()
+    const exporting = offer.getStream(['files', 'tracks.db'], { signal: cancel.signal })
+    await held
+    cancel.abort()
+    await expect(exporting).rejects.toThrow()
+
+    // The check may still go on to touch the copy's name, so the delete waits for it, up to its limit.
+    const res = await request(h.app).delete(DELETE_URL)
+
+    expect(res.status).toBe(409)
+    expect(res.body.message).toMatch(/has not been removed yet/)
+    expect(h.store()).toBeDefined()
+    release()
+    // Within the delete's wait once the check has answered.
+    await request(h.app).delete(DELETE_URL).expect(200)
+  })
 
   it('refuses a delete while a backup export is being prepared, and keeps recording', async () => {
     const h = withTracks([SELF_CONTEXT, [60.1, 24.9]])

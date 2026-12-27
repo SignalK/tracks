@@ -51,17 +51,13 @@ export interface BackupExport {
   offer: BackupExportOffer
   /** Ends a running export, on a stop or a reset, and waits until its copy is gone; a copy admitted before it is refused. */
   /**
-   * Answers whether no copy is left: false when its removal failed, or with `limit`, when that many
-   * milliseconds passed first. The export ends either way.
+   * Answers whether the export has let go of its copy's name: false with `limit`, when that many
+   * milliseconds passed first. The export ends either way. A copy it could not remove is left to the
+   * next export's or delete's checks, which never take the database for it.
    */
   end: (limit?: number) => Promise<boolean>
   /** Whether an export is being prepared, which a stop would have to wait out: SQLite's copy of the whole database included. */
   preparing: () => boolean
-  /**
-   * A store opened, which may be on any file now: a copy left by an earlier export is no longer retried by `end`,
-   * only removed by an export's or a reset's checks that it is not the database.
-   */
-  storeOpened: () => void
 }
 
 export interface BackupExportDeps {
@@ -207,15 +203,11 @@ async function claim(copy: string, database: string, stillWanted: () => void): P
   }
 }
 
-// Not awaited by a stop; a copy left behind is reported, and the next end, export or reset removes it.
-async function removeCopy(file: string, warn: (msg: string) => void): Promise<boolean> {
-  return rm(file, { force: true }).then(
-    () => true,
-    (err: unknown) => {
-      warn(`Could not remove the backup export copy ${file}: ${err instanceof Error ? err.message : String(err)}`)
-      return false
-    },
-  )
+// Not awaited by a stop; a copy left behind is reported, and the next export or a delete removes it.
+async function removeCopy(file: string, warn: (msg: string) => void): Promise<void> {
+  await rm(file, { force: true }).catch((err: unknown) => {
+    warn(`Could not remove the backup export copy ${file}: ${err instanceof Error ? err.message : String(err)}`)
+  })
 }
 
 /**
@@ -239,10 +231,6 @@ export function backupExportOffer(
   let generation = 0
   let stream: ReadStream | undefined
   let running: Promise<void> = Promise.resolve()
-  // The copy of an export whose removal failed, which `end` tries again.
-  let leftover: string | undefined
-  // Stores opened so far: a copy is retried only while no store has opened since its export began.
-  let stores = 0
 
   const recording = (): string => {
     const file = database()
@@ -266,7 +254,6 @@ export function backupExportOffer(
       copying = true
       preparing = true
       const started = generation
-      const storesAtStart = stores
       const copy = copyPath(dirname(file))
       let release = (): void => undefined
       running = new Promise((resolve) => {
@@ -275,7 +262,7 @@ export function backupExportOffer(
       // Only the file this request created is removed: whatever else is at the name is left alone.
       let created = false
       const done = async (): Promise<void> => {
-        if (created && !(await removeCopy(copy, warn)) && stores === storesAtStart) leftover = copy
+        if (created) await removeCopy(copy, warn)
         stream = undefined
         copying = false
         preparing = false
@@ -295,8 +282,6 @@ export function backupExportOffer(
         await assertRoomFor(dirname(copy), await estimate(file), freeSpace)
         await claim(copy, file, stillWanted)
         created = true
-        // The claim removed any copy an earlier export left.
-        leftover = undefined
       })()
       try {
         if (!(await settlesFirst(prepared, checkWithin, signal))) {
@@ -336,23 +321,10 @@ export function backupExportOffer(
 
   return {
     offer,
-    storeOpened: () => {
-      stores++
-      leftover = undefined
-    },
     end: async (limit = Infinity) => {
       generation++
       stream?.destroy(new Error('tracks stopped recording'))
-      // Tried again as an export of its own, so no new export starts at the same name meanwhile.
-      if (!copying && leftover !== undefined) {
-        const file = leftover
-        copying = true
-        running = removeCopy(file, warn).then((removed) => {
-          if (removed && leftover === file) leftover = undefined
-          copying = false
-        })
-      }
-      const ended = running.then(() => leftover === undefined)
+      const ended = running.then(() => true)
       return limit === Infinity ? ended : within(ended, limit, false)
     },
     preparing: () => preparing,
